@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-02T08:45:00Z",
+  "title": "OKX 量化模拟交易",
+  "extensions": {
+    "colorMeta": {
+      "primary": { "role": "primary", "displayName": "连接动作" },
+      "shortAverage": { "role": "accent", "displayName": "5 小时均线" },
+      "longAverage": { "role": "accent", "displayName": "20 小时均线" },
+      "forecast": { "role": "accent", "displayName": "Kronos 预测" },
+      "ledgerAccent": { "role": "accent", "displayName": "策略净值" }
+    }
+  }
+}

@@ -1,0 +1,143 @@
+.dashboard-heading,
+.strategy-brief {
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
+
+.dashboard-heading {
+  padding-block: clamp(.25rem, 2vw, 1.5rem) .25rem;
+}
+
+.dashboard-heading h1 {
+  font-size: clamp(2rem, 5vw, 3.5rem);
+  line-height: 1.15;
+  font-weight: 720;
+  letter-spacing: -.035em;
+  margin: 0;
+  padding: 0;
+}
+
+.dashboard-heading p {
+  color: #50625b;
+  margin: .6rem 0 0;
+}
+
+.dashboard-heading span {
+  margin-inline: .4em;
+}
+
+.strategy-brief {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  background: #142d28;
+  color: #f2f8f4;
+  border-radius: 16px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.strategy-decision,
+.strategy-ledger {
+  padding: clamp(1.25rem, 3.7vw, 2.75rem);
+}
+
+.strategy-decision {
+  align-self: center;
+}
+
+.strategy-ledger {
+  background: #1d3933;
+}
+
+.strategy-brief h2,
+.strategy-brief h3 {
+  color: inherit;
+  padding: 0;
+  margin: 0;
+}
+
+.strategy-brief h2 {
+  font-size: clamp(1.45rem, 3.5vw, 2.5rem);
+  line-height: 1.25;
+  letter-spacing: -.027em;
+  margin-block: .65rem .8rem;
+}
+
+.strategy-brief h3 {
+  font-size: 1.1rem;
+}
+
+.strategy-brief p {
+  color: #c9dcd2;
+  line-height: 1.6;
+  margin: 0;
+}
+
+.strategy-brief .engine-state {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  color: #f2f8f4;
+  font-size: .875rem;
+}
+
+.engine-state::before {
+  content: "";
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  background: #a8b7b0;
+}
+
+.engine-state[data-active="true"]::before {
+  background: #70dbb2;
+}
+
+.strategy-brief .action-note {
+  margin-block-start: .65rem;
+  color: #ffffff;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.strategy-brief .strategy-time,
+.strategy-ledger p {
+  margin-block-start: 1rem;
+  font-size: .82rem;
+}
+
+.strategy-ledger dl {
+  margin: .65rem 0 0;
+}
+
+.strategy-ledger dl div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .15rem .7rem;
+  border-bottom: 1px solid #416259;
+  padding-block: .55rem;
+}
+
+.strategy-ledger dt {
+  color: #c9dcd2;
+}
+
+.strategy-ledger dd {
+  margin: 0;
+  font-weight: 700;
+}
+
+.strategy-ledger dl div:nth-last-child(-n+2) dd {
+  color: #8be5c2;
+}
+
+main :is(button, a):focus-visible {
+  outline: 2px solid #17665b;
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+  .strategy-brief {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,15 @@
+[server]
+address = "127.0.0.1"
+port = 8512
+headless = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#17665B"
+backgroundColor = "#FAF9F5"
+secondaryBackgroundColor = "#EEEEE6"
+textColor = "#182B2A"
+font = "sans serif"
