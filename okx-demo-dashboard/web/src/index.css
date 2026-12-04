@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+:root {
+  --bg-page: #f4f6f8;
+  --bg-card: #ffffff;
+  --bg-subtle: #eef2f6;
+  --border-card: #dde4ec;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #0d9488;
+  --accent-soft: rgba(13, 148, 136, 0.12);
+  --up: #10b981;
+  --down: #ef4444;
+}
+
+html.dark {
+  --bg-page: #0b1118;
+  --bg-card: #121a24;
+  --bg-subtle: #182330;
+  --border-card: #223042;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #14b8a6;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --up: #22c55e;
+  --down: #f43f5e;
+}
+
+body {
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  margin: 0;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: 14px;
+}
+
+.subtle-box {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+}

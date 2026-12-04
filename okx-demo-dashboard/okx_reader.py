@@ -1,9 +1,12 @@
-"""OKX Demo spot data and orders. Credentials stay in this process."""
+"""OKX Demo spot data, account overview, and orders."""
 
 from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
+import time
+import urllib.request
+import json
 
 import ccxt
 import pandas as pd
@@ -14,7 +17,91 @@ SITES = {
     "欧洲站 · my.okx.com": ccxt.myokx,
     "美国站 · app.okx.com": ccxt.okxus,
 }
-INSTRUMENTS = ("BTC-USDT", "BTC-USDC", "ETH-USDT", "ETH-USDC", "SOL-USDT", "SOL-USDC")
+INSTRUMENTS = ("BTC-USDT", "ETH-USDT", "SOL-USDT", "BTC-USDC", "ETH-USDC", "SOL-USDC")
+BARS = {
+    "1m": {"label": "1 分钟", "minutes": 1, "periods_per_year": 365 * 1440},
+    "3m": {"label": "3 分钟", "minutes": 3, "periods_per_year": 365 * 480},
+    "5m": {"label": "5 分钟", "minutes": 5, "periods_per_year": 365 * 288},
+    "15m": {"label": "15 分钟", "minutes": 15, "periods_per_year": 365 * 96},
+}
+INTERNAL_BARS = set(BARS) | {"1H", "1D", "1Dutc"}
+
+_FX_CACHE = {"rate": 7.25, "ts": 0.0, "source": "参考汇率"}
+
+
+def usd_cny_rate() -> dict:
+    """Fetch and cache USD/CNY exchange rate (hourly), safely falling back to 7.25."""
+    now = time.time()
+    if now - _FX_CACHE["ts"] < 3600 and _FX_CACHE["ts"] > 0:
+        return {"rate": _FX_CACHE["rate"], "source": _FX_CACHE["source"]}
+    try:
+        req = urllib.request.Request(
+            "https://open.er-api.com/v6/latest/USD",
+            headers={"User-Agent": "okx-demo-dashboard/3.0"},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        cny = float(payload.get("rates", {}).get("CNY") or 0)
+        if 5.5 < cny < 9.5:
+            _FX_CACHE["rate"] = round(cny, 4)
+            _FX_CACHE["ts"] = now
+            _FX_CACHE["source"] = "实时汇率"
+            return {"rate": _FX_CACHE["rate"], "source": _FX_CACHE["source"]}
+    except Exception:
+        pass
+    _FX_CACHE["ts"] = now - 3000  # retry again in ~10 minutes if failed
+    return {"rate": _FX_CACHE["rate"], "source": _FX_CACHE["source"]}
+
+
+def daily_market_stats(site: str, instrument: str) -> dict:
+    """Return intuitive daily market metrics (last, today open, prev close, today high/low, change)."""
+    with closing(demo_client(site)) as client:
+        ticker_rows = client.public_get_market_ticker({"instId": instrument})["data"]
+        if not ticker_rows:
+            raise ValueError("暂未获取到实时行情。")
+        t = ticker_rows[0]
+        last_price = float(t.get("last") or 0)
+        high_24h = float(t.get("high24h") or last_price)
+        low_24h = float(t.get("low24h") or last_price)
+        open_24h = float(t.get("open24h") or last_price)
+        sod_utc8 = float(t.get("sodUtc8") or open_24h)
+        vol_ccy_24h = float(t.get("volCcy24h") or 0)
+
+        # Fetch today & yesterday Beijing-time daily candles for exact open / prev_close / today high & low
+        today_open = sod_utc8
+        prev_close = sod_utc8
+        today_high = high_24h
+        today_low = low_24h
+        try:
+            d_rows = client.public_get_market_candles({"instId": instrument, "bar": "1D", "limit": "2"})["data"]
+            if d_rows:
+                # OKX returns newest candle first
+                today_row = d_rows[0]
+                today_open = float(today_row[1])
+                today_high = float(today_row[2])
+                today_low = float(today_row[3])
+                if len(d_rows) >= 2:
+                    prev_close = float(d_rows[1][4])
+                else:
+                    prev_close = today_open
+        except Exception:
+            pass
+
+    ref_base = prev_close if prev_close > 0 else today_open
+    change_usd = last_price - ref_base
+    change_pct = (change_usd / ref_base * 100.0) if ref_base > 0 else 0.0
+
+    return {
+        "instrument": instrument,
+        "last_price": round(last_price, 2),
+        "today_open": round(today_open, 2),
+        "prev_close": round(prev_close, 2),
+        "today_high": round(today_high, 2),
+        "today_low": round(today_low, 2),
+        "change_usd": round(change_usd, 2),
+        "change_pct": round(change_pct, 2),
+        "vol_usd_24h": round(vol_ccy_24h * last_price if vol_ccy_24h < 1e7 else vol_ccy_24h, 2),
+    }
 
 
 class OrderProblem(ValueError):
@@ -34,7 +121,7 @@ class DemoCredentials:
 
 def demo_client(site, credentials=None):
     options = {
-        "timeout": 8000,
+        "timeout": 10000,
         "enableRateLimit": True,
         "requests_trust_env": True,
     }
@@ -47,16 +134,41 @@ def demo_client(site, credentials=None):
 
 
 def closed_candles(site, instrument, bar="1H", limit=120):
-    # The raw endpoint preserves the official confirm field.
+    """Fetch up to `limit` confirmed closed candles (supports >100 via pagination)."""
+    if bar not in INTERNAL_BARS:
+        bar = "5m"
+    target = max(20, min(int(limit), 300))
+    collected = []
+    after = None
     with closing(demo_client(site)) as client:
-        reply = client.public_get_market_candles({
-            "instId": instrument, "bar": bar, "limit": limit,
-        })
-    rows = [[int(row[0]), *(float(value) for value in row[1:5]), float(row[5]), float(row[7])]
-            for row in reply["data"] if len(row) >= 9 and str(row[8]) == "1"]
-    candles = pd.DataFrame(rows, columns=["日期", "开盘", "最高", "最低", "收盘", "volume", "amount"])
+        while len(collected) < target:
+            batch = min(100, target - len(collected) + 5)
+            params = {"instId": instrument, "bar": bar, "limit": str(batch)}
+            if after is not None:
+                params["after"] = str(after)
+            reply = client.public_get_market_candles(params)
+            data = reply.get("data") or []
+            if not data:
+                break
+            for row in data:
+                if len(row) >= 9 and str(row[8]) == "1":
+                    collected.append([
+                        int(row[0]),
+                        *(float(value) for value in row[1:5]),
+                        float(row[5]),
+                        float(row[7]),
+                    ])
+            oldest_ts = min(int(row[0]) for row in data)
+            if after is not None and oldest_ts >= after:
+                break
+            after = oldest_ts
+            if len(data) < batch:
+                break
+    candles = pd.DataFrame(collected, columns=["日期", "开盘", "最高", "最低", "收盘", "volume", "amount"])
+    if candles.empty:
+        return candles
     candles["日期"] = pd.to_datetime(candles["日期"], unit="ms", utc=True)
-    candles = candles.sort_values("日期").drop_duplicates("日期").set_index("日期")
+    candles = candles.sort_values("日期").drop_duplicates("日期").tail(target).set_index("日期")
     candles["MA5"] = candles["收盘"].rolling(5).mean()
     candles["MA20"] = candles["收盘"].rolling(20).mean()
     return candles
@@ -85,6 +197,70 @@ def account_snapshot(site, credentials, instrument):
     return balance[0].get("details", []), orders, fills
 
 
+def account_overview(site, credentials):
+    """Full OKX Demo account snapshot: total equity, all non-zero spot assets, all open orders, recent fills."""
+    with closing(demo_client(site, credentials)) as client:
+        config = client.private_get_account_config()["data"]
+        permissions = []
+        uid = ""
+        if config:
+            uid = str(config[0].get("uid", ""))
+            permissions = [p.strip().lower() for p in config[0].get("perm", "").split(",") if p.strip()]
+        balance_rows = client.private_get_account_balance()["data"]
+        if not balance_rows:
+            raise ValueError("账户余额接口没有返回账户记录。")
+        account = balance_rows[0]
+        total_eq = float(account.get("totalEq") or 0)
+        details = account.get("details", [])
+
+        assets = []
+        usdt_avail = 0.0
+        usdt_total = 0.0
+        holdings_usd = 0.0
+        for item in details:
+            ccy = item.get("ccy", "")
+            cash_bal = float(item.get("cashBal") or 0)
+            avail_bal = float(item.get("availBal") or 0)
+            frozen_bal = float(item.get("frozenBal") or 0)
+            eq_usd = float(item.get("eqUsd") or 0)
+            upl = float(item.get("upl") or 0)
+            if ccy == "USDT":
+                usdt_avail = avail_bal
+                usdt_total = cash_bal
+            if cash_bal <= 0 and eq_usd <= 0.01:
+                continue
+            if ccy not in ("USDT", "USDC", "USD"):
+                holdings_usd += eq_usd
+            unit_price = (eq_usd / cash_bal) if cash_bal > 0 else 0.0
+            assets.append({
+                "ccy": ccy,
+                "cash_bal": cash_bal,
+                "avail_bal": avail_bal,
+                "frozen_bal": frozen_bal,
+                "eq_usd": round(eq_usd, 2),
+                "unit_price": round(unit_price, 4),
+                "upl": round(upl, 2),
+                "pct": round((eq_usd / total_eq * 100) if total_eq > 0 else 0.0, 2),
+            })
+        assets.sort(key=lambda a: a["eq_usd"], reverse=True)
+
+        open_orders = client.private_get_trade_orders_pending({"instType": "SPOT", "limit": 50})["data"]
+        fills = client.private_get_trade_fills({"instType": "SPOT", "limit": 50})["data"]
+
+    return {
+        "uid": uid,
+        "permissions": permissions,
+        "can_trade": "trade" in permissions and "withdraw" not in permissions,
+        "total_eq_usd": round(total_eq, 2),
+        "usdt_avail": round(usdt_avail, 2),
+        "usdt_total": round(usdt_total, 2),
+        "holdings_usd": round(holdings_usd, 2),
+        "assets": assets,
+        "open_orders": open_orders,
+        "fills": fills,
+    }
+
+
 def order_permission(client):
     if client.headers.get("x-simulated-trading") != "1":
         raise OrderProblem("模拟盘请求头缺失，操作已停止。")
@@ -98,7 +274,7 @@ def order_permission(client):
 
 
 def positive_decimal(text, label):
-    text = text.strip()
+    text = str(text).strip()
     if not re.fullmatch(r"(?:\d{1,16}(?:\.\d{1,18})?|\.\d{1,18})", text):
         raise OrderProblem(f"{label}请输入普通小数。")
     value = Decimal(text)
@@ -140,7 +316,8 @@ def order_receipt(method, params):
         record = records[0]
         code = str(record.get("sCode", ""))
         if code.isdigit() and code != "0":
-            raise OrderProblem(f"OKX 拒绝了请求（错误码 {code}）。请核对价格、数量和可用余额。")
+            msg = record.get("sMsg") or "请核对价格、数量和可用余额。"
+            raise OrderProblem(f"OKX 拒绝了请求（错误码 {code}）：{msg}")
         if code != "0" or not record.get("ordId"):
             raise OrderUncertain("OKX 回执不完整。请先查单。")
         return record["ordId"]
@@ -152,6 +329,25 @@ def place_demo_limit(site, credentials, instrument, side, price, amount, client_
     with closing(demo_client(site, credentials)) as client:
         order_permission(client)
         params = checked_order(client, instrument, side, price, amount, client_id)
+        return order_receipt(client.private_post_trade_order, params)
+
+
+def place_demo_market(site, credentials, instrument, side, amount, client_id):
+    """Submit a simulated spot market order (buy uses quote USDT amount; sell uses base coin amount)."""
+    if instrument not in INSTRUMENTS or side not in ("buy", "sell"):
+        raise OrderProblem("请选择支持的现货交易对和买卖方向。")
+    sz = positive_decimal(amount, "下单金额" if side == "buy" else "卖出数量")
+    with closing(demo_client(site, credentials)) as client:
+        order_permission(client)
+        params = {
+            "instId": instrument,
+            "tdMode": "cash",
+            "ordType": "market",
+            "side": side,
+            "sz": format(sz, "f"),
+            "clOrdId": client_id,
+            "tgtCcy": "quote_ccy" if side == "buy" else "base_ccy",
+        }
         return order_receipt(client.private_post_trade_order, params)
 
 
@@ -188,6 +384,8 @@ def problem(exc):
         return "目前无法连到 OKX。请检查网络、系统代理和所选站点，再刷新。"
     if isinstance(exc, ccxt.BaseError):
         match = re.search(r'"code"\s*:\s*"(\d{5})"', str(exc))
+        if match and match.group(1) == "50123":
+            return "OKX 拒绝下单（错误码 50123）：当前模拟盘 API Key 未开通该币种的现货交易权限，请在 OKX 模拟交易 API 设置中开启币种交易权限。"
         code = f"（错误码 {match.group(1)}）" if match else ""
         return f"OKX 未返回所需数据{code}。请核对站点、交易对和模拟账户设置。"
     return "收到的数据不完整。请刷新后重试。"

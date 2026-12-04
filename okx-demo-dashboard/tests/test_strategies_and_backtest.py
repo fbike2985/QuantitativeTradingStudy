@@ -1,0 +1,141 @@
+"""Tests for flagship short-term strategy: event-driven entry, cooldown, breakeven, trailing TP, and /api/dashboard."""
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import config_store  # noqa: E402
+from backtester import run_backtest  # noqa: E402
+from okx_reader import BARS  # noqa: E402
+from strategies import evaluate_strategy  # noqa: E402
+from strategy_runner import FlagshipConfig, evaluate_exit_decision  # noqa: E402
+import server  # noqa: E402
+
+
+def _make_uptrend_pullback_candles(n: int = 160) -> pd.DataFrame:
+    idx = pd.date_range("2026-12-01 00:00", periods=n, freq="5min", tz="UTC")
+    base = np.linspace(50000, 56000, n) + 450 * np.sin(np.linspace(0, 10 * np.pi, n))
+    close = pd.Series(base, index=idx, dtype=float)
+    open_s = close.shift(1).fillna(close.iloc[0])
+    high = np.maximum(open_s, close) * 1.003
+    low = np.minimum(open_s, close) * 0.996
+    vols = [120.0 if i % 5 != 0 else 260.0 for i in range(n)]
+    return pd.DataFrame({
+        "开盘": open_s,
+        "最高": high,
+        "最低": low,
+        "收盘": close,
+        "volume": vols,
+        "amount": close * pd.Series(vols, index=idx),
+    }, index=idx)
+
+
+def _make_downtrend_candles(n: int = 120) -> pd.DataFrame:
+    idx = pd.date_range("2026-12-01 00:00", periods=n, freq="5min", tz="UTC")
+    prices = np.linspace(55000, 50000, n)
+    close = pd.Series(prices, index=idx, dtype=float)
+    return pd.DataFrame({
+        "开盘": close + 10,
+        "最高": close + 20,
+        "最低": close - 20,
+        "收盘": close,
+        "volume": [150.0] * n,
+        "amount": close * 150.0,
+    }, index=idx)
+
+
+def test_only_short_term_bars_and_no_buy_in_downtrend():
+    assert set(BARS.keys()) == {"1m", "3m", "5m", "15m"}
+    down = _make_downtrend_candles(120)
+    ev = evaluate_strategy(down, "flagship_short")
+    # Strict trend filter: never trigger a buy signal during steady downtrend
+    assert all(e != 1 for e in ev["events"])
+    assert ev["summary"]["trend_bullish"] is False
+
+
+def test_three_tier_exit_decision_logic():
+    cfg = FlagshipConfig(
+        stop_loss_pct=1.2,
+        breakeven_trigger_pct=0.8,
+        breakeven_floor_pct=0.2,
+        trailing_trigger_pct=1.5,
+        trailing_drop_pct=0.45,
+        cooldown_minutes=30,
+    )
+    # 1. Hard stop-loss triggers cooldown flag
+    sell, is_sl, reason = evaluate_exit_decision(cfg, entry_price=100.0, live_price=98.7, peak_price=100.2, trend_break=False)
+    assert sell is True and is_sl is True and "止损" in reason
+
+    # 2. Breakeven shield: peaked +1.0%, dropped back to +0.15% -> exit with profit, NOT stop-loss
+    sell, is_sl, reason = evaluate_exit_decision(cfg, entry_price=100.0, live_price=100.15, peak_price=101.0, trend_break=False)
+    assert sell is True and is_sl is False and "保本" in reason
+
+    # 3. Trailing take-profit: peaked +2.0% (102.0), dropped 0.5% to 101.49 -> lock profit
+    sell, is_sl, reason = evaluate_exit_decision(cfg, entry_price=100.0, live_price=101.49, peak_price=102.0, trend_break=False)
+    assert sell is True and is_sl is False and "追踪止盈" in reason
+
+    # 4. Normal holding within safe band -> hold
+    sell, is_sl, _ = evaluate_exit_decision(cfg, entry_price=100.0, live_price=100.4, peak_price=100.5, trend_break=False)
+    assert sell is False and is_sl is False
+
+
+def test_backtester_with_three_tier_protection():
+    candles = _make_uptrend_pullback_candles(160)
+    report = run_backtest(
+        candles=candles,
+        bar="5m",
+        initial_capital=5000.0,
+        order_usdt=1000.0,
+        stop_loss_pct=1.2,
+        breakeven_trigger_pct=0.8,
+        breakeven_floor_pct=0.2,
+        trailing_trigger_pct=1.5,
+        trailing_drop_pct=0.45,
+        cooldown_bars=6,
+    )
+    assert report["candle_count"] == 160
+    assert report["metrics"]["initial_capital"] == 5000.0
+    assert report["metrics"]["max_drawdown_pct"] <= 0.0
+
+
+def test_config_store_masks_secrets(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr(config_store, "ENV_PATH", env_file)
+    for k in config_store.ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    config_store.save_credentials("全球站 · www.okx.com", "1234567890abcdef", "my-secret", "my-pass")
+    st = config_store.masked_status()
+    assert st["configured"] is True
+    assert st["key_masked"] == "1234****cdef"
+    assert "my-secret" not in str(st)
+
+
+def test_dashboard_and_chart_api_smoke(monkeypatch):
+    candles = _make_uptrend_pullback_candles(140)
+    monkeypatch.setattr(server, "closed_candles", lambda site, inst, bar="5m", limit=140: candles.tail(limit))
+    monkeypatch.setattr(server, "daily_market_stats", lambda site, inst: {
+        "instrument": inst, "last_price": 52000.0, "today_open": 51800.0,
+        "prev_close": 51750.0, "today_high": 52500.0, "today_low": 51200.0,
+        "change_usd": 250.0, "change_pct": 0.48, "vol_usd_24h": 1e8,
+    })
+    monkeypatch.setattr(server, "usd_cny_rate", lambda: {"rate": 7.25, "source": "测试汇率"})
+    monkeypatch.setattr(server, "load_site_and_credentials", lambda: ("全球站 · www.okx.com", None))
+
+    client = TestClient(server.app)
+    r_dash = client.get("/api/dashboard")
+    assert r_dash.status_code == 200
+    body = r_dash.json()
+    assert body["fx"]["rate"] == 7.25
+    assert body["market_daily"]["today_open"] == 51800.0
+    assert body["market_daily"]["prev_close"] == 51750.0
+    assert "flagship" in body
+
+    r_chart = client.get("/api/market/chart?instrument=BTC-USDT&bar=5m")
+    assert r_chart.status_code == 200
+    assert len(r_chart.json()["overlays"]) == 2
