@@ -139,3 +139,49 @@ def test_dashboard_and_chart_api_smoke(monkeypatch):
     r_chart = client.get("/api/market/chart?instrument=BTC-USDT&bar=5m")
     assert r_chart.status_code == 200
     assert len(r_chart.json()["overlays"]) == 2
+
+    r_ai = client.get("/api/ai/status")
+    assert r_ai.status_code == 200
+    ai_body = r_ai.json()
+    assert ai_body["config"]["model"]
+    assert "providers" in ai_body
+    assert "quota" in ai_body
+
+
+def test_ai_provider_capability_and_reviewer_daily_cap(tmp_path, monkeypatch):
+    import ai_providers
+    import ai_reviewer
+
+    # Verify capability detection across providers
+    assert ai_providers.describe_model("gpt-6.2-astra", "openai")["reasoning_mode"] == "effort"
+    assert ai_providers.describe_model("gemini-2.5-pro", "gemini")["reasoning_mode"] == "effort"
+    assert ai_providers.describe_model("deepseek-reasoner", "deepseek")["reasoning_mode"] == "fixed_reasoning"
+    assert ai_providers.describe_model("deepseek-chat", "deepseek")["reasoning_mode"] == "standard"
+
+    db_path = tmp_path / "ai_test.sqlite3"
+    reviewer = ai_reviewer.AiReviewer(database=db_path)
+    reviewer.update_config(ai_reviewer.AiReviewConfig(
+        enabled=True, provider="deepseek", base_url="https://api.deepseek.com/v1",
+        model="deepseek-reasoner", reasoning_effort="high", interval_hours=6, daily_limit=1, auto_apply=False,
+    ))
+
+    monkeypatch.setattr(ai_reviewer, "load_ai_key", lambda: "sk-deepseek-dummy")
+    monkeypatch.setattr(ai_reviewer, "load_site_and_credentials", lambda: ("全球站 · www.okx.com", None))
+    monkeypatch.setattr(ai_reviewer, "closed_candles", lambda site, inst, bar="5m", limit=288: _make_uptrend_pullback_candles(160))
+    monkeypatch.setattr(ai_reviewer, "call_llm", lambda **kw: {
+        "text": '{"diagnosis": "DeepSeek 复盘：震荡偏多", "should_update": false, "changes_summary": "保持现有参数", "suggested": {}}',
+        "input_tokens": 800,
+        "output_tokens": 350,
+        "reasoning_tokens": 210,
+        "total_tokens": 1150,
+    })
+
+    st = reviewer.trigger_review(trigger_kind="manual")
+    assert st["quota"]["today_calls"] == 1
+    assert st["quota"]["total_tokens"] == 1150
+    assert st["quota"]["total_reasoning_tokens"] == 210
+    assert len(st["logs"]) == 1
+
+    import pytest
+    with pytest.raises(ValueError, match="已达上限"):
+        reviewer.trigger_review(trigger_kind="manual")

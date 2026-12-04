@@ -16,8 +16,12 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ai_reviewer import AiReviewConfig, ai_reviewer
 from backtester import run_backtest
-from config_store import clear_credentials, load_site_and_credentials, masked_status, save_credentials
+from config_store import (
+    clear_credentials, load_site_and_credentials, masked_status,
+    save_credentials,
+)
 from live_quote import LiveQuote
 from okx_reader import (
     BARS, DemoCredentials, INSTRUMENTS, OrderProblem, SITES,
@@ -36,6 +40,7 @@ API_ERRORS = (ccxt.BaseError, OrderProblem, ValueError, TypeError, KeyError)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     flagship.auto_resume()
+    ai_reviewer.start_scheduler()
     yield
 
 
@@ -89,6 +94,24 @@ class FlagshipConfigPayload(BaseModel):
     trailing_drop_pct: float = Field(default=0.45, ge=0.15, le=5.0)
     cooldown_minutes: int = Field(default=30, ge=0, le=240)
     params: dict[str, Any] = Field(default_factory=dict)
+
+
+class AiConfigPayload(BaseModel):
+    mode: str = "auto"
+    enabled: bool = True
+    provider: str = "openai"
+    base_url: str = ""
+    model: str = "gpt-6.2-astra"
+    reasoning_effort: str = "high"
+    interval_hours: int = Field(default=6, ge=2, le=24)
+    daily_limit: int = Field(default=4, ge=1, le=12)
+    auto_apply: bool = True
+
+
+class AiProbePayload(BaseModel):
+    api_key: str = ""
+    provider: str = "auto"
+    base_url: str = ""
 
 
 class BacktestPayload(BaseModel):
@@ -197,7 +220,59 @@ def api_dashboard():
         "account_error": account_error,
         "market_daily": market_daily,
         "flagship": flagship.snapshot(live_price=live_price),
+        "ai_review": ai_reviewer.status(),
     }
+
+
+# ---------------- AI Strategy Coach (Review-Only) ----------------
+
+@app.get("/api/ai/status")
+def api_ai_status():
+    return ai_reviewer.status()
+
+
+@app.post("/api/ai/config")
+def api_ai_config(payload: AiConfigPayload):
+    cfg = AiReviewConfig(
+        mode=payload.mode,
+        enabled=payload.enabled,
+        provider=payload.provider,
+        base_url=payload.base_url,
+        model=payload.model,
+        reasoning_effort=payload.reasoning_effort,
+        interval_hours=payload.interval_hours,
+        daily_limit=payload.daily_limit,
+        auto_apply=payload.auto_apply,
+    )
+    return ai_reviewer.update_config(cfg)
+
+
+@app.post("/api/ai/probe")
+def api_ai_probe(payload: AiProbePayload):
+    try:
+        return ai_reviewer.probe_and_configure(
+            api_key=payload.api_key,
+            provider=payload.provider,
+            custom_base_url=payload.base_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/review")
+def api_ai_trigger_review():
+    try:
+        return ai_reviewer.trigger_review(trigger_kind="manual", force=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/ai/apply/{log_id}")
+def api_ai_apply_suggestion(log_id: int):
+    try:
+        return ai_reviewer.apply_log_suggestion(log_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------- Flagship Controls ----------------

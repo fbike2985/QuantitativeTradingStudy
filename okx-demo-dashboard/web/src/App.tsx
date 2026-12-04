@@ -159,7 +159,12 @@ export default function App() {
             onGoOptimize={() => setTab("optimize")}
           />
         ) : (
-          <StrategyView dark={dark} data={data} onFlagshipUpdated={handleFlagshipUpdated} />
+          <StrategyView
+            dark={dark}
+            data={data}
+            onFlagshipUpdated={handleFlagshipUpdated}
+            onRefreshDashboard={loadDashboard}
+          />
         )}
       </main>
 

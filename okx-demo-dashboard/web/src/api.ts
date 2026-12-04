@@ -105,6 +105,72 @@ export interface FlagshipSnapshot {
   bills: BillItem[];
 }
 
+export interface AiReviewLog {
+  id: number;
+  time_bj: string;
+  trigger_kind: string;
+  model: string;
+  reasoning_effort: string;
+  status: string;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  applied: boolean;
+  diagnosis: string;
+  changes_summary: string;
+  old_score_text: string;
+  new_score_text: string;
+  error_msg: string;
+  has_suggestion?: boolean;
+}
+
+export interface AiModelCap {
+  id: string;
+  reasoning_mode: "effort" | "fixed_reasoning" | "standard";
+  supported_efforts: string[];
+  badge: string;
+  priority: number;
+}
+
+export interface AiReviewStatus {
+  config: {
+    mode: "off" | "manual" | "auto";
+    enabled: boolean;
+    provider: string;
+    provider_name?: string;
+    base_url: string;
+    model: string;
+    reasoning_effort: string;
+    interval_hours: number;
+    daily_limit: number;
+    auto_apply: boolean;
+  };
+  providers: { id: string; name: string; base_url: string }[];
+  models: AiModelCap[];
+  current_model_cap: AiModelCap;
+  ai_key: { configured: boolean; key_masked: string };
+  running: boolean;
+  last_review_bj: string;
+  next_review_bj: string;
+  countdown_text?: string;
+  last_error: string;
+  paused_reason: string;
+  detected_message?: string;
+  quota: {
+    today_calls: number;
+    daily_limit: number;
+    today_tokens: number;
+    total_calls: number;
+    success_calls: number;
+    total_input_tokens: number;
+    total_output_tokens: number;
+    total_reasoning_tokens: number;
+    total_tokens: number;
+  };
+  logs: AiReviewLog[];
+}
+
 export interface DashboardData {
   fx: FxInfo;
   config_status: ConfigStatus;
@@ -119,6 +185,7 @@ export interface DashboardData {
   account_error: string;
   market_daily: MarketDaily | null;
   flagship: FlagshipSnapshot;
+  ai_review?: AiReviewStatus;
 }
 
 export interface MarketChartData {
@@ -219,4 +286,11 @@ export const api = {
     trailing_drop_pct: number;
     cooldown_minutes: number;
   }) => request<BacktestReport>("/api/backtest/run", { method: "POST", body: JSON.stringify(payload) }),
+  getAiStatus: () => request<AiReviewStatus>("/api/ai/status"),
+  updateAiConfig: (payload: Omit<AiReviewStatus["config"], "provider_name">) =>
+    request<AiReviewStatus>("/api/ai/config", { method: "POST", body: JSON.stringify(payload) }),
+  probeAiKey: (payload: { api_key: string; provider: string; base_url?: string }) =>
+    request<AiReviewStatus>("/api/ai/probe", { method: "POST", body: JSON.stringify(payload) }),
+  triggerAiReview: () => request<AiReviewStatus>("/api/ai/review", { method: "POST" }),
+  applyAiSuggestion: (logId: number) => request<AiReviewStatus>(`/api/ai/apply/${logId}`, { method: "POST" }),
 };

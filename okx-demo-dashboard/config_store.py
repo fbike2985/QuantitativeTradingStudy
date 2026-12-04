@@ -71,6 +71,42 @@ def mask_key(api_key: str) -> str:
     return f"{api_key[:4]}****{api_key[-4:]}"
 
 
+def load_ai_key() -> str:
+    with _LOCK:
+        data = _read_env_map()
+    return (
+        data.get("AI_API_KEY")
+        or data.get("OPENAI_API_KEY")
+        or os.environ.get("AI_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or ""
+    ).strip()
+
+
+def save_ai_key(api_key: str) -> None:
+    api_key = api_key.strip()
+    if not api_key:
+        raise ValueError("请输入有效的 AI API Key。")
+    with _LOCK:
+        if not ENV_PATH.exists():
+            ENV_PATH.write_text("# Local credentials (ignored by git)\n", encoding="utf-8")
+        set_key(str(ENV_PATH), "AI_API_KEY", api_key)
+
+
+def ai_key_status() -> dict:
+    key = load_ai_key()
+    return {
+        "configured": bool(key),
+        "key_masked": mask_key(key) if key else "",
+    }
+
+
+# Legacy aliases
+load_openai_key = load_ai_key
+save_openai_key = save_ai_key
+openai_key_status = ai_key_status
+
+
 def masked_status() -> dict:
     site, creds = load_site_and_credentials()
     return {
@@ -78,4 +114,5 @@ def masked_status() -> dict:
         "site": site,
         "key_masked": mask_key(creds.key) if creds else "",
         "sites": list(SITES.keys()),
+        "openai": ai_key_status(),
     }

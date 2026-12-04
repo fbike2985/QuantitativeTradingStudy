@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { EChartsOption } from "echarts";
 import { CheckCircle2, ShieldAlert, Sliders, TrendingUp } from "lucide-react";
 import { api, BacktestReport, DashboardData, FlagshipConfig, FlagshipSnapshot } from "../api";
+import { AiCoachPanel } from "../components/AiCoachPanel";
 import { fmtCny, fmtSignedCny, fmtSignedPct, fmtSignedUsd, fmtUsd } from "../components/DualMoney";
 import { EChart } from "../components/EChart";
 
@@ -9,9 +10,10 @@ interface StrategyViewProps {
   dark: boolean;
   data: DashboardData | null;
   onFlagshipUpdated: (f: FlagshipSnapshot) => void;
+  onRefreshDashboard: () => void;
 }
 
-export function StrategyView({ dark, data, onFlagshipUpdated }: StrategyViewProps) {
+export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard }: StrategyViewProps) {
   const fx = data?.fx.rate || 7.25;
   const current = data?.flagship.config;
 
@@ -71,6 +73,25 @@ export function StrategyView({ dark, data, onFlagshipUpdated }: StrategyViewProp
   useEffect(() => {
     handleBacktest();
   }, []);
+
+  // Automatically sync form inputs when AI auto-updates or user applies an AI suggestion
+  const cfgKey = current ? JSON.stringify(current) : "";
+  useEffect(() => {
+    if (!current) return;
+    setInstrument(current.instrument);
+    setBar(current.bar);
+    setOrderUsdt(current.order_usdt);
+    setStopLossPct(current.stop_loss_pct);
+    setBeTrigger(current.breakeven_trigger_pct);
+    setBeFloor(current.breakeven_floor_pct);
+    setTrTrigger(current.trailing_trigger_pct);
+    setTrDrop(current.trailing_drop_pct);
+    setCooldownMin(current.cooldown_minutes);
+    setTrendEma(current.params.trend_ema);
+    setPullbackEma(current.params.pullback_ema);
+    setRsiEntry(current.params.rsi_entry);
+    setVolMult(current.params.vol_mult);
+  }, [cfgKey]);
 
   const handleSave = async () => {
     setSaveLoading(true);
@@ -140,7 +161,16 @@ export function StrategyView({ dark, data, onFlagshipUpdated }: StrategyViewProp
   const m = report?.metrics;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div className="space-y-5">
+      <AiCoachPanel
+        initial={data?.ai_review}
+        onParamsMayHaveUpdated={() => {
+          onRefreshDashboard();
+          setTimeout(handleBacktest, 400);
+        }}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Left: Plain-Chinese Parameter Tuning */}
       <div className="lg:col-span-5 card p-5 space-y-4">
         <div className="flex items-center gap-2">
@@ -346,6 +376,7 @@ export function StrategyView({ dark, data, onFlagshipUpdated }: StrategyViewProp
           </div>
         </div>
       </div>
+    </div>
     </div>
   );
 }
