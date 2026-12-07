@@ -15,7 +15,7 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
   const [model, setModel] = useState(initial?.config.model || "gpt-6.2-astra");
   const [effort, setEffort] = useState(initial?.config.reasoning_effort || "high");
   const [intervalHours, setIntervalHours] = useState(initial?.config.interval_hours || 6);
-  const [dailyLimit, setDailyLimit] = useState(initial?.config.daily_limit || 4);
+  const [dailyLimit, setDailyLimit] = useState(initial?.config.daily_limit ?? 0);
   const [autoApply, setAutoApply] = useState(initial?.config.auto_apply ?? true);
 
   // Key & auto-detect box
@@ -49,6 +49,20 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
 
   useEffect(() => {
     load();
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api.getAiStatus();
+        setAi((prev) => {
+          if (prev && st.last_review_bj && st.last_review_bj !== prev.last_review_bj) {
+            onParamsMayHaveUpdated?.();
+          }
+          return st;
+        });
+      } catch {
+        // ignore background poll errors
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
   }, []);
 
   const selectedModelCap: AiModelCap | undefined =
@@ -124,7 +138,7 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
     try {
       const st = await api.triggerAiReview();
       syncFromStatus(st);
-      setTip({ kind: "ok", text: "AI 深度复盘已完成！已在下方记录结论与 Token 消耗。" });
+      setTip({ kind: "ok", text: "AI 深度复盘优化已完成，已自动择优生效并同步下方策略表单与回测图！" });
       onParamsMayHaveUpdated?.();
     } catch (e) {
       setTip({ kind: "err", text: e instanceof Error ? e.message : "复盘调用失败" });
@@ -167,7 +181,7 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
           </h2>
           <p className="text-xs text-[var(--text-secondary)] mt-0.5 flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            平时每 10 秒盯盘和买卖 <strong>0 调用 AI</strong>；仅按复盘周期触发，且新参数必须通过本地回测更优才会生效。
+            平时每 10 秒盯盘和买卖 <strong>0 调用 AI</strong>；只要执行一次复盘（手动或定时），就会自动结合 14 组本地回测择优并生效策略。
           </p>
         </div>
 
@@ -347,13 +361,15 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
       {/* 4 Quota & Token Telemetry Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
         <div className="subtle-box p-3">
-          <div className="text-[11px] text-[var(--text-muted)]">今日调用 / 每日硬上限</div>
+          <div className="text-[11px] text-[var(--text-muted)]">今日复盘统计</div>
           <div className="text-lg font-bold mt-1">
             {q?.today_calls ?? 0}{" "}
-            <span className="text-sm font-normal text-[var(--text-muted)]">/ {q?.daily_limit ?? dailyLimit} 次</span>
+            <span className="text-sm font-normal text-[var(--text-muted)]">
+              {(q?.daily_limit ?? dailyLimit) > 0 ? `/ 定时 ${q?.daily_limit ?? dailyLimit} 次` : "次 · 不限次"}
+            </span>
           </div>
           <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
-            今日消耗 {(q?.today_tokens ?? 0).toLocaleString()} Tokens
+            手动随时可用 · 今日 {(q?.today_tokens ?? 0).toLocaleString()} Tokens
           </div>
         </div>
 
@@ -440,20 +456,20 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
         </div>
 
         <div>
-          <label className="block text-[11px] text-[var(--text-muted)] mb-1">每日次数上限</label>
+          <label className="block text-[11px] text-[var(--text-muted)] mb-1">定时每日上限（0=不限）</label>
           <input
             type="number"
-            min={1}
-            max={12}
+            min={0}
+            max={99}
             value={dailyLimit}
             onChange={(e) => setDailyLimit(Number(e.target.value))}
-            className="w-20 rounded-lg px-2.5 py-1.5 bg-[var(--bg-card)] border border-[var(--border-card)] tabular-nums"
+            className="w-24 rounded-lg px-2.5 py-1.5 bg-[var(--bg-card)] border border-[var(--border-card)] tabular-nums"
           />
         </div>
 
         <label className="inline-flex items-center gap-1.5 pb-1.5 cursor-pointer">
           <input type="checkbox" checked={autoApply} onChange={(e) => setAutoApply(e.target.checked)} />
-          <span>回测更优自动更新</span>
+          <span>每次复盘自动优化生效</span>
         </label>
 
         <button
@@ -488,7 +504,7 @@ export function AiCoachPanel({ initial, onParamsMayHaveUpdated }: AiCoachPanelPr
                             log.applied ? "bg-emerald-500/15 text-emerald-400" : "bg-slate-500/20 text-[var(--text-secondary)]"
                           }`}
                         >
-                          {log.applied ? "已自动更新策略" : "保留原参数"}
+                          {log.applied ? "已自动优化生效" : "未自动应用"}
                         </span>
                         {!log.applied && log.has_suggestion && (
                           <button

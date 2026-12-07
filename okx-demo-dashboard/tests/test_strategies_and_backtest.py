@@ -58,6 +58,11 @@ def test_only_short_term_bars_and_no_buy_in_downtrend():
     assert all(e != 1 for e in ev["events"])
     assert ev["summary"]["trend_bullish"] is False
 
+    # Active in uptrend pullbacks (prevents over-filtering dead strategy regression)
+    up = _make_uptrend_pullback_candles(160)
+    ev_up = evaluate_strategy(up, "flagship_short")
+    assert any(e == 1 for e in ev_up["events"])
+
 
 def test_three_tier_exit_decision_logic():
     cfg = FlagshipConfig(
@@ -182,6 +187,40 @@ def test_ai_provider_capability_and_reviewer_daily_cap(tmp_path, monkeypatch):
     assert st["quota"]["total_reasoning_tokens"] == 210
     assert len(st["logs"]) == 1
 
+    # Manual review is NEVER blocked by daily_limit or cooldown (user can run anytime)
+    st2 = reviewer.trigger_review(trigger_kind="manual")
+    assert st2["quota"]["today_calls"] == 2
+
+    # Scheduled review still honors daily_limit when daily_limit > 0
     import pytest
-    with pytest.raises(ValueError, match="已达上限"):
-        reviewer.trigger_review(trigger_kind="manual")
+    with pytest.raises(ValueError, match="上限"):
+        reviewer.trigger_review(trigger_kind="scheduled")
+
+
+def test_ai_review_auto_optimizes_both_manual_and_scheduled(tmp_path, monkeypatch):
+    import ai_reviewer
+    from strategy_runner import FlagshipEngine
+
+    db_path = tmp_path / "ai_auto.sqlite3"
+    engine = FlagshipEngine(database=db_path)
+    monkeypatch.setattr(ai_reviewer, "flagship", engine)
+    reviewer = ai_reviewer.AiReviewer(database=db_path)
+    reviewer.update_config(ai_reviewer.AiReviewConfig(
+        mode="auto", enabled=True, provider="deepseek", base_url="https://api.deepseek.com/v1",
+        model="deepseek-flash", reasoning_effort="standard", interval_hours=4, daily_limit=4, auto_apply=True,
+    ))
+    monkeypatch.setattr(ai_reviewer, "load_ai_key", lambda: "sk-deepseek-dummy")
+    monkeypatch.setattr(ai_reviewer, "load_site_and_credentials", lambda: ("全球站 · www.okx.com", None))
+    monkeypatch.setattr(ai_reviewer, "closed_candles", lambda site, inst, bar="5m", limit=288: _make_uptrend_pullback_candles(160))
+    monkeypatch.setattr(ai_reviewer, "call_llm", lambda **kw: {
+        "text": '{"diagnosis": "测试行情", "should_update": false, "changes_summary": "微调参数", "suggested": {"trend_ema": 40, "pullback_ema": 11, "rsi_entry": 56, "vol_mult": 0.65, "stop_loss_pct": 1.8, "breakeven_trigger_pct": 1.2, "breakeven_floor_pct": 0.35, "trailing_trigger_pct": 2.0, "trailing_drop_pct": 0.55, "cooldown_minutes": 20}}',
+        "input_tokens": 500, "output_tokens": 200, "reasoning_tokens": 0, "total_tokens": 700,
+    })
+
+    st1 = reviewer.trigger_review(trigger_kind="manual")
+    assert st1["logs"][0]["applied"] is True
+    assert engine.load_config().params["trend_ema"] in (40, 45, 35, 50, 30, 60, 25)
+
+    st2 = reviewer.trigger_review(trigger_kind="scheduled")
+    assert st2["logs"][0]["applied"] is True
+    assert st2["logs"][0]["trigger_kind"] == "定时复盘"

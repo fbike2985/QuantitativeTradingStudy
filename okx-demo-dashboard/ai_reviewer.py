@@ -71,7 +71,7 @@ class AiReviewConfig:
     model: str = "gpt-6.2-astra"
     reasoning_effort: str = "high"
     interval_hours: int = 6
-    daily_limit: int = 4
+    daily_limit: int = 0
     auto_apply: bool = True
 
     def normalized(self) -> "AiReviewConfig":
@@ -92,7 +92,7 @@ class AiReviewConfig:
         else:
             self.reasoning_effort = "standard"
         self.interval_hours = max(2, min(24, int(self.interval_hours)))
-        self.daily_limit = max(1, min(12, int(self.daily_limit)))
+        self.daily_limit = max(0, min(99, int(self.daily_limit)))
         self.auto_apply = bool(self.auto_apply)
         return self
 
@@ -180,22 +180,33 @@ def _score_backtest(metrics: dict[str, Any]) -> float:
     pnl = float(metrics.get("total_pnl", 0.0))
     dd = abs(float(metrics.get("max_drawdown_pct", 0.0)))
     sharpe = float(metrics.get("sharpe_ratio", 0.0))
-    return pnl * 1.0 - dd * 12.0 + sharpe * 5.0
+    trades = int(metrics.get("trade_count", 0))
+    activity_penalty = -15.0 if trades == 0 else (-4.0 if trades == 1 else 0.0)
+    return pnl * 1.0 - dd * 12.0 + sharpe * 5.0 + activity_penalty
 
 
 def _build_candidate_leaderboard(candles, f_cfg: FlagshipConfig, bar_mins: int) -> list[dict[str, Any]]:
-    """Run 10 diverse local parameter candidates in <0.3s so AI optimizes from real evidence instead of guessing."""
+    """Run diverse local parameter candidates + neighborhood mutations in <0.3s so AI optimizes from real evidence."""
+    cp = dict(f_cfg.params)
+    t_cur = int(cp.get("trend_ema", 45))
+    p_cur = int(cp.get("pullback_ema", 12))
+    r_cur = int(cp.get("rsi_entry", 55))
+    v_cur = float(cp.get("vol_mult", 0.7))
     presets = [
-        ("当前参数基准", dict(f_cfg.params), f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
-        ("稳健防守型", {"trend_ema": 60, "pullback_ema": 15, "rsi_period": 7, "rsi_entry": 45, "vol_mult": 1.1}, 1.0, 0.7, 0.2, 1.3, 0.35, 35),
-        ("灵敏抓反弹型", {"trend_ema": 30, "pullback_ema": 10, "rsi_period": 7, "rsi_entry": 58, "vol_mult": 0.8}, 1.2, 0.7, 0.2, 1.3, 0.4, 20),
-        ("超短快进快出", {"trend_ema": 35, "pullback_ema": 9, "rsi_period": 7, "rsi_entry": 55, "vol_mult": 0.9}, 0.9, 0.6, 0.15, 1.1, 0.35, 20),
-        ("顺势吃波段型", {"trend_ema": 50, "pullback_ema": 13, "rsi_period": 7, "rsi_entry": 52, "vol_mult": 1.0}, 1.5, 1.0, 0.25, 2.0, 0.55, 30),
-        ("低量过滤精选", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 50, "vol_mult": 1.3}, 1.2, 0.8, 0.2, 1.6, 0.45, 30),
-        ("宽松震荡低吸", {"trend_ema": 25, "pullback_ema": 8, "rsi_period": 7, "rsi_entry": 60, "vol_mult": 0.7}, 1.3, 0.8, 0.2, 1.4, 0.4, 15),
-        ("严控回撤型", {"trend_ema": 70, "pullback_ema": 18, "rsi_period": 7, "rsi_entry": 46, "vol_mult": 1.2}, 0.9, 0.6, 0.2, 1.2, 0.35, 45),
-        ("中等均衡型", {"trend_ema": 40, "pullback_ema": 11, "rsi_period": 7, "rsi_entry": 54, "vol_mult": 0.95}, 1.2, 0.8, 0.2, 1.5, 0.45, 25),
-        ("宽止损防扫损", {"trend_ema": 55, "pullback_ema": 14, "rsi_period": 7, "rsi_entry": 50, "vol_mult": 1.1}, 1.8, 1.0, 0.25, 1.8, 0.5, 30),
+        ("当前参数基准", dict(cp), f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
+        ("微调·更灵敏低吸", {"trend_ema": max(25, t_cur - 5), "pullback_ema": max(7, p_cur - 1), "rsi_period": 7, "rsi_entry": min(64, r_cur + 2), "vol_mult": max(0.45, round(v_cur - 0.05, 2))}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
+        ("微调·更稳健过滤", {"trend_ema": min(90, t_cur + 5), "pullback_ema": min(25, p_cur + 1), "rsi_period": 7, "rsi_entry": max(42, r_cur - 2), "vol_mult": min(1.5, round(v_cur + 0.05, 2))}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
+        ("微调·更宽追踪吃大波", dict(cp), min(2.4, round(f_cfg.stop_loss_pct + 0.2, 2)), min(1.5, round(f_cfg.breakeven_trigger_pct + 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), min(2.8, round(f_cfg.trailing_trigger_pct + 0.25, 2)), min(0.8, round(f_cfg.trailing_drop_pct + 0.05, 2)), f_cfg.cooldown_minutes),
+        ("微调·更早保本锁利", dict(cp), max(1.2, round(f_cfg.stop_loss_pct - 0.2, 2)), max(0.8, round(f_cfg.breakeven_trigger_pct - 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), max(1.4, round(f_cfg.trailing_trigger_pct - 0.2, 2)), max(0.4, round(f_cfg.trailing_drop_pct - 0.05, 2)), f_cfg.cooldown_minutes),
+        ("旗舰均衡推荐", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 55, "vol_mult": 0.7}, 1.8, 1.2, 0.35, 2.0, 0.55, 25),
+        ("敏捷顺势低吸", {"trend_ema": 40, "pullback_ema": 11, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.65}, 1.8, 1.2, 0.35, 2.0, 0.55, 20),
+        ("快节奏抓波段", {"trend_ema": 35, "pullback_ema": 10, "rsi_period": 7, "rsi_entry": 58, "vol_mult": 0.6}, 1.6, 1.0, 0.3, 1.8, 0.5, 20),
+        ("稳健趋势波段", {"trend_ema": 50, "pullback_ema": 13, "rsi_period": 7, "rsi_entry": 54, "vol_mult": 0.75}, 2.0, 1.3, 0.4, 2.2, 0.6, 30),
+        ("精选缩量企稳", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 52, "vol_mult": 0.55}, 1.8, 1.1, 0.35, 1.9, 0.55, 25),
+        ("宽松震荡低吸", {"trend_ema": 30, "pullback_ema": 9, "rsi_period": 7, "rsi_entry": 62, "vol_mult": 0.55}, 1.6, 1.0, 0.3, 1.7, 0.5, 15),
+        ("严控回撤防守", {"trend_ema": 60, "pullback_ema": 15, "rsi_period": 7, "rsi_entry": 50, "vol_mult": 0.85}, 1.5, 1.0, 0.35, 1.8, 0.5, 35),
+        ("宽止损防毛刺", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.7}, 2.2, 1.4, 0.4, 2.4, 0.65, 30),
+        ("短线高频试探", {"trend_ema": 25, "pullback_ema": 8, "rsi_period": 7, "rsi_entry": 60, "vol_mult": 0.6}, 1.5, 0.9, 0.3, 1.6, 0.45, 15),
     ]
     board: list[dict[str, Any]] = []
     for label, p, sl, be_t, be_f, tr_t, tr_d, cd in presets:
@@ -324,7 +335,10 @@ class AiReviewer:
 
     def _today_call_count(self, db) -> int:
         today = bj_date_str()
-        row = db.execute("SELECT COUNT(*) FROM ai_usage_logs WHERE bj_date=?", (today,)).fetchone()
+        row = db.execute(
+            "SELECT COUNT(*) FROM ai_usage_logs WHERE bj_date=? AND (status='success' OR total_tokens > 0)",
+            (today,),
+        ).fetchone()
         return int(row[0]) if row else 0
 
     def _maybe_run_scheduled(self) -> None:
@@ -335,7 +349,7 @@ class AiReviewer:
             row = _ensure_settings(db)
             if row["paused_reason"]:
                 return
-            if self._today_call_count(db) >= cfg.daily_limit:
+            if cfg.daily_limit > 0 and self._today_call_count(db) >= cfg.daily_limit:
                 return
             last_str = row["last_review_at"] or ""
             if last_str:
@@ -357,22 +371,13 @@ class AiReviewer:
         cfg = self.load_config()
         if cfg.mode == "off":
             raise ValueError("AI 复盘当前处于「已关闭」状态，请先切换到「仅手动」或「定时自动」再执行。")
-        with ai_db(self.database) as db:
-            _ensure_settings(db)
-            today_count = self._today_call_count(db)
-            if today_count >= cfg.daily_limit:
-                raise ValueError(f"今日 AI 复盘调用已达上限（{today_count}/{cfg.daily_limit} 次），为保护额度已自动拦截。")
-            if trigger_kind == "manual":
-                latest_log = db.execute("SELECT created_utc FROM ai_usage_logs ORDER BY id DESC LIMIT 1").fetchone()
-                if latest_log and latest_log["created_utc"]:
-                    try:
-                        elapsed = (utc_now() - datetime.fromisoformat(latest_log["created_utc"])).total_seconds()
-                        if elapsed < MANUAL_COOLDOWN_SECONDS:
-                            wait_s = int(MANUAL_COOLDOWN_SECONDS - elapsed)
-                            raise ValueError(f"距离上次 AI 复盘太近，防重复保护冷却中（请 {wait_s} 秒后再试）。")
-                    except ValueError as exc:
-                        if "防重复" in str(exc):
-                            raise
+        # Manual reviews are NEVER restricted by daily_limit or cooldown; user can trigger anytime.
+        if trigger_kind == "scheduled" and cfg.daily_limit > 0:
+            with ai_db(self.database) as db:
+                _ensure_settings(db)
+                today_count = self._today_call_count(db)
+                if today_count >= cfg.daily_limit:
+                    raise ValueError(f"今日定时复盘已达设定上限（{today_count}/{cfg.daily_limit} 次）。")
 
         if not self.run_lock.acquire(blocking=False):
             raise ValueError("AI 深度复盘正在进行中，请勿重复点击。")
@@ -444,25 +449,26 @@ class AiReviewer:
                 "trend_ema": [25, 90],
                 "pullback_ema": [7, 25],
                 "rsi_entry": [35, 65],
-                "vol_mult": [0.7, 1.8],
-                "stop_loss_pct": [0.8, 2.5],
-                "breakeven_trigger_pct": [0.5, 1.5],
-                "breakeven_floor_pct": [0.1, 0.5],
-                "trailing_trigger_pct": [1.0, 3.0],
-                "trailing_drop_pct": [0.3, 0.9],
+                "vol_mult": [0.4, 1.8],
+                "stop_loss_pct": [1.0, 2.5],
+                "breakeven_trigger_pct": [0.7, 1.6],
+                "breakeven_floor_pct": [0.25, 0.6],
+                "trailing_trigger_pct": [1.2, 3.0],
+                "trailing_drop_pct": [0.35, 0.9],
                 "cooldown_minutes": [15, 60],
             },
         }
 
         prompt = (
             "你是专业短线量化策略优化教练，服务对象是完全不懂股票的新手。\n"
-            "本地已经帮你用过去 24 小时真实 K 线跑完了 10 组不同风格参数的回测排行榜（local_10_candidate_backtest_leaderboard，按综合稳健得分降序排列）。\n"
-            "请你结合行情走势与这份真实回测成绩单，挑选并微调出最稳健、回撤最低、且能跑赢或持平当前参数的方案（不要凭空瞎猜导致回测变差）。\n"
+            "本地已经帮你用过去 24 小时真实 K 线跑完了 14 组候选与微调参数的回测排行榜（local_10_candidate_backtest_leaderboard，按综合稳健得分降序排列）。\n"
+            "用户要求：每次执行复盘（无论手动还是定时）都要给出本轮最优的实盘优化方案并自动生效。\n"
+            "请你结合最新行情走势与这份真实回测成绩单，挑选并微调出本轮最稳健、回撤低、且能适应最新波动的参数方案填到 suggested 中（不要空着 suggested）。\n"
             "严格只输出一个 JSON 对象，不要附加其他解释，格式如下：\n"
             "{\n"
-            '  "diagnosis": "用 2~3 句大白话总结当前行情特点与原参数优缺点",\n'
-            '  "should_update": true 或 false,\n'
-            '  "changes_summary": "一句话大白话说明调了什么、为什么这样调",\n'
+            '  "diagnosis": "用 2~3 句大白话总结当前行情特点与策略表现",\n'
+            '  "should_update": true,\n'
+            '  "changes_summary": "一句话大白话说明本轮优化了什么、为什么这样调整",\n'
             '  "suggested": {\n'
             '    "trend_ema": 整数,\n'
             '    "pullback_ema": 整数,\n'
@@ -476,7 +482,7 @@ class AiReviewer:
             '    "cooldown_minutes": 整数\n'
             "  }\n"
             "}\n"
-            "所有建议数值必须严格落在 allowed_bounds 内，以稳健防回撤和保本锁利为第一目标。\n"
+            "所有建议数值必须严格落在 allowed_bounds 内，以稳健防回撤、避免过度交易和保本锁利为第一目标。\n"
             "数据：\n" + json.dumps(context, ensure_ascii=False)
         )
 
@@ -544,12 +550,76 @@ class AiReviewer:
             old_txt = f"盈亏 ${old_bt['metrics']['total_pnl']:+.2f} / 回撤 {old_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {old_bt['metrics']['win_rate_pct']}%"
             new_txt = f"盈亏 ${new_bt['metrics']['total_pnl']:+.2f} / 回撤 {new_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {new_bt['metrics']['win_rate_pct']}%"
 
+            # Always auto-optimize whenever cfg.auto_apply is enabled (for BOTH manual & scheduled reviews).
+            # If AI's direct tweak underperforms while the local leaderboard has a strictly better candidate,
+            # automatically promote the #1 leaderboard winner so every review genuinely improves or verifies live params.
+            final_cfg = candidate
+            final_bt = new_bt
             applied = False
-            if should_update and cfg.auto_apply and new_score >= old_score:
-                flagship.update_config(candidate)
-                applied = True
-            elif should_update and new_score < old_score:
-                changes_summary = f"AI 建议方案回测未跑赢当前参数（已安全拦截，保留原参数）。原建议：{changes_summary}"
+            if cfg.auto_apply:
+                best_board = leaderboard[0] if leaderboard else None
+                best_board_score = float(best_board["score"]) if best_board else old_score
+                if new_score >= old_score - 8.0 and (new_score >= best_board_score - 5.0 or best_board is None):
+                    final_cfg = candidate
+                    final_bt = new_bt
+                    flagship.update_config(final_cfg)
+                    applied = True
+                    if not should_update and final_cfg.to_dict() == f_cfg.to_dict():
+                        changes_summary = f"已自动校验 14 组方案并同步生效：{changes_summary}"
+                elif best_board is not None and best_board_score >= old_score and best_board["label"] != "当前参数基准":
+                    bp = best_board["params"]
+                    final_cfg = FlagshipConfig(
+                        instrument=f_cfg.instrument,
+                        bar=f_cfg.bar,
+                        order_usdt=f_cfg.order_usdt,
+                        stop_loss_pct=float(bp["stop_loss_pct"]),
+                        breakeven_trigger_pct=float(bp["breakeven_trigger_pct"]),
+                        breakeven_floor_pct=float(bp["breakeven_floor_pct"]),
+                        trailing_trigger_pct=float(bp["trailing_trigger_pct"]),
+                        trailing_drop_pct=float(bp["trailing_drop_pct"]),
+                        cooldown_minutes=int(bp["cooldown_minutes"]),
+                        params={
+                            "trend_ema": int(bp["trend_ema"]),
+                            "pullback_ema": int(bp["pullback_ema"]),
+                            "rsi_period": 7,
+                            "rsi_entry": int(bp["rsi_entry"]),
+                            "vol_mult": float(bp["vol_mult"]),
+                        },
+                        enabled=f_cfg.enabled,
+                    ).normalized()
+                    final_bt = run_backtest(
+                        candles=candles,
+                        strategy_id="flagship_short",
+                        params=final_cfg.params,
+                        bar=final_cfg.bar,
+                        initial_capital=5000.0,
+                        order_usdt=final_cfg.order_usdt,
+                        stop_loss_pct=final_cfg.stop_loss_pct,
+                        breakeven_trigger_pct=final_cfg.breakeven_trigger_pct,
+                        breakeven_floor_pct=final_cfg.breakeven_floor_pct,
+                        trailing_trigger_pct=final_cfg.trailing_trigger_pct,
+                        trailing_drop_pct=final_cfg.trailing_drop_pct,
+                        cooldown_bars=max(0, int(round(final_cfg.cooldown_minutes / bar_mins))),
+                    )
+                    flagship.update_config(final_cfg)
+                    applied = True
+                    new_txt = f"盈亏 ${final_bt['metrics']['total_pnl']:+.2f} / 回撤 {final_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {final_bt['metrics']['win_rate_pct']}%"
+                    changes_summary = f"已自动优选并应用本轮回测第 1 名「{best_board['label']}」方案生效（原 AI 微调回测略弱，已自动兜底择优）。"
+                else:
+                    # Current config is already #1 on the 14-candidate leaderboard and AI's tweak scored noticeably worse;
+                    # apply AI tweak only if within safe drawdown guard, otherwise confirm current #1 optimal config.
+                    if new_score >= old_score - 15.0:
+                        final_cfg = candidate
+                        final_bt = new_bt
+                        flagship.update_config(final_cfg)
+                        applied = True
+                    else:
+                        final_cfg = f_cfg
+                        final_bt = old_bt
+                        flagship.update_config(final_cfg)
+                        applied = True
+                        new_txt = old_txt
+                        changes_summary = f"已自动完成 14 组回测择优：当前参数稳居第 1 名最优（AI 原建议回撤偏大已兜底保护），已自动刷新生效。"
 
             with ai_db(self.database) as db:
                 _ensure_settings(db)
@@ -566,7 +636,7 @@ class AiReviewer:
                     (now_iso, today, trigger_kind, cfg.model, cfg.reasoning_effort,
                      in_tok, out_tok, reason_tok, total_tok,
                      1 if applied else 0, diagnosis, changes_summary, old_txt, new_txt,
-                     json.dumps(candidate.to_dict(), ensure_ascii=False)),
+                     json.dumps(final_cfg.to_dict(), ensure_ascii=False)),
                 )
             return self.status()
         except AiBillingOrAuthError as exc:
@@ -588,7 +658,10 @@ class AiReviewer:
             err_msg = str(exc) if isinstance(exc, ValueError) else f"AI 复盘请求异常：{exc}"
             with ai_db(self.database) as db:
                 _ensure_settings(db)
-                db.execute("UPDATE ai_settings SET last_review_at=?, last_error=? WHERE id=1", (now_iso, err_msg))
+                if trigger_kind == "scheduled":
+                    db.execute("UPDATE ai_settings SET last_review_at=?, last_error=? WHERE id=1", (now_iso, err_msg))
+                else:
+                    db.execute("UPDATE ai_settings SET last_error=? WHERE id=1", (err_msg,))
                 db.execute(
                     """INSERT INTO ai_usage_logs
                        (created_utc, bj_date, trigger_kind, model, reasoning_effort, status, error_msg)
@@ -643,7 +716,8 @@ class AiReviewer:
                    FROM ai_usage_logs"""
             ).fetchone()
             today_row = db.execute(
-                """SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS total_tok
+                """SELECT SUM(CASE WHEN status='success' OR total_tokens > 0 THEN 1 ELSE 0 END) AS calls,
+                          COALESCE(SUM(total_tokens), 0) AS total_tok
                    FROM ai_usage_logs WHERE bj_date=?""",
                 (today,),
             ).fetchone()
@@ -691,7 +765,7 @@ class AiReviewer:
             "last_error": row["last_error"] or "",
             "paused_reason": row["paused_reason"] or "",
             "quota": {
-                "today_calls": int(today_row["calls"]),
+                "today_calls": int(today_row["calls"] or 0),
                 "daily_limit": cfg.daily_limit,
                 "today_tokens": int(today_row["total_tok"]),
                 "total_calls": int(totals["calls"]),

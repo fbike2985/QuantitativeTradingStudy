@@ -6,9 +6,51 @@ and OpenRouter / One-API (OpenAI-compatible endpoint standardization).
 
 from __future__ import annotations
 
+import ssl
+import time
 from typing import Any
 
 import httpx
+
+
+DOMESTIC_PROVIDERS = {"deepseek", "siliconflow", "dashscope", "moonshot"}
+
+
+def _http_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    provider: str = "",
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 120.0,
+) -> httpx.Response:
+    """Resilient HTTP helper avoiding proxy SSL EOF drops.
+
+    - Domestic China AI endpoints (DeepSeek/SiliconFlow/DashScope/Moonshot) try direct TLS first
+      (bypassing local Clash/proxy nodes that frequently reset long-running reasoning connections),
+      falling back to system proxy only if direct fails.
+    - Overseas endpoints use system proxy with automatic retry on transient SSL/transport EOF errors.
+    """
+    req_headers = dict(headers)
+    req_headers.setdefault("Connection", "close")
+    is_domestic = provider in DOMESTIC_PROVIDERS
+    plans: list[bool] = [False, False, True] if is_domestic else [True, True]
+
+    last_exc: Exception | None = None
+    for idx, trust_env in enumerate(plans):
+        try:
+            with httpx.Client(timeout=timeout, trust_env=trust_env, http2=False) as client:
+                if method.upper() == "GET":
+                    return client.get(url, headers=req_headers)
+                return client.post(url, headers=req_headers, json=json_body)
+        except (httpx.TransportError, ssl.SSLError, OSError) as exc:
+            last_exc = exc
+            if idx + 1 < len(plans):
+                time.sleep(0.8)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 PROVIDERS: dict[str, dict[str, str]] = {
@@ -89,15 +131,19 @@ def _is_chat_model(model_id: str) -> bool:
 def _fetch_models_for_endpoint(provider: str, base_url: str, api_key: str) -> list[str]:
     base = base_url.rstrip("/")
     if provider == "anthropic":
-        r = httpx.get(
+        r = _http_request(
+            "GET",
             f"{base}/models",
             headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+            provider=provider,
             timeout=12.0,
         )
     else:
-        r = httpx.get(
+        r = _http_request(
+            "GET",
             f"{base}/models",
             headers={"Authorization": f"Bearer {api_key}"},
+            provider=provider,
             timeout=12.0,
         )
     if r.status_code != 200:
@@ -212,14 +258,16 @@ def call_llm(
         }
         if cap["reasoning_mode"] == "effort" and reasoning_effort in THINKING_BUDGETS:
             payload["thinking"] = {"type": "enabled", "budget_tokens": THINKING_BUDGETS[reasoning_effort]}
-        resp = httpx.post(
+        resp = _http_request(
+            "POST",
             f"{base}/messages",
             headers={
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
                 "Content-Type": "application/json",
             },
-            json=payload,
+            provider=provider,
+            json_body=payload,
             timeout=timeout,
         )
         _check_http_error(resp, "Anthropic")
@@ -241,10 +289,12 @@ def call_llm(
         payload = {"model": model, "input": prompt}
         if reasoning_effort in ("low", "medium", "high"):
             payload["reasoning"] = {"effort": reasoning_effort}
-        resp = httpx.post(
+        resp = _http_request(
+            "POST",
             f"{base}/responses",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=payload,
+            provider=provider,
+            json_body=payload,
             timeout=timeout,
         )
         _check_http_error(resp, "OpenAI")
@@ -270,10 +320,12 @@ def call_llm(
     if cap["reasoning_mode"] == "effort" and reasoning_effort in ("low", "medium", "high"):
         payload["reasoning_effort"] = reasoning_effort
 
-    resp = httpx.post(
+    resp = _http_request(
+        "POST",
         f"{base}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
+        provider=provider,
+        json_body=payload,
         timeout=timeout,
     )
     _check_http_error(resp, PROVIDERS.get(provider, {}).get("name", "AI"))

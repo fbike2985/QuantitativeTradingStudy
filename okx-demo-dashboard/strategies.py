@@ -24,11 +24,11 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         ),
         "subchart": None,
         "params": [
-            {"key": "trend_ema", "label": "大方向生命线 (EMA)", "type": "int", "default": 50, "min": 20, "max": 120, "step": 5, "help": "价格低于这条线说明偏弱下跌，禁止买入"},
-            {"key": "pullback_ema", "label": "短线均价线 (EMA)", "type": "int", "default": 13, "min": 5, "max": 35, "step": 1, "help": "多头趋势下回踩这条均价线企稳时寻找低吸买点"},
+            {"key": "trend_ema", "label": "大方向生命线 (EMA)", "type": "int", "default": 45, "min": 20, "max": 120, "step": 5, "help": "价格站稳且生命线走平向上才允许做多，防止阴跌接飞刀"},
+            {"key": "pullback_ema", "label": "短线均价线 (EMA)", "type": "int", "default": 12, "min": 5, "max": 35, "step": 1, "help": "多头趋势下回踩这条短线均价线并收阳企稳时寻找低吸买点"},
             {"key": "rsi_period", "label": "短线强弱周期 (RSI)", "type": "int", "default": 7, "min": 4, "max": 21, "step": 1, "help": "衡量短线回调是否充分"},
-            {"key": "rsi_entry", "label": "低吸强弱上限", "type": "int", "default": 52, "min": 25, "max": 70, "step": 2, "help": "回调后企稳且 RSI 不高于该值才允许买（防止追在高点）"},
-            {"key": "vol_mult", "label": "量能确认倍数", "type": "float", "default": 1.0, "min": 0.5, "max": 2.5, "step": 0.1, "help": "买入 K 线成交量须不低于近 20 根均量的该倍数"},
+            {"key": "rsi_entry", "label": "回调强弱上限", "type": "int", "default": 55, "min": 30, "max": 72, "step": 2, "help": "回踩阶段（前两根 K 线）RSI 须曾回落到此值以下，且当前不超买追高"},
+            {"key": "vol_mult", "label": "量能确认倍数", "type": "float", "default": 0.7, "min": 0.3, "max": 2.0, "step": 0.05, "help": "反弹 K 线成交量须不低于近 20 根均量的该倍数（默认 0.7 避免误杀缩量企稳）"},
         ],
     },
 }
@@ -132,40 +132,77 @@ def evaluate_strategy(
     target_positions = [0] * n
     signals: list[dict[str, Any]] = []
 
-    for i in range(1, n):
+    for i in range(2, n):
         c_now = close.iloc[i]
         o_now = open_s.iloc[i]
         l_now = low_s.iloc[i]
         c_prev = close.iloc[i - 1]
+        c_prev2 = close.iloc[i - 2]
         t_now = trend_ema.iloc[i]
         t_prev = trend_ema.iloc[i - 1]
+        t_prev2 = trend_ema.iloc[i - 2]
+        t_slope_ref = trend_ema.iloc[i - 5] if i >= 5 else t_prev
         p_now = pull_ema.iloc[i]
+        p_prev = pull_ema.iloc[i - 1]
         r_now = rsi_s.iloc[i]
+        r_prev = rsi_s.iloc[i - 1]
+        r_prev2 = rsi_s.iloc[i - 2]
         v_now = volume.iloc[i]
         v_avg = vol_ma.iloc[i]
 
         if pd.isna(t_now) or pd.isna(p_now) or pd.isna(r_now):
             continue
 
-        # Trend filter: price above trend EMA and trend EMA not falling sharply
-        uptrend = c_now > t_now and (pd.isna(t_prev) or t_now >= t_prev * 0.9995)
+        # 1) Confirmed uptrend: price > trend EMA, short EMA aligned, trend EMA rising over 5 bars
+        slope_ok = pd.isna(t_slope_ref) or (t_now > t_slope_ref)
+        uptrend = (c_now > t_now) and (p_now >= t_now * 0.999) and slope_ok
 
-        # Fresh pullback-bounce buy trigger:
-        # 1) Uptrend confirmed (price > EMA50)
-        # 2) Candle touched/dipped near pullback EMA13 (low <= pull_ema * 1.003 or prev close <= pull_ema)
-        # 3) Current candle bounced green (close > open and close > pull_ema * 0.999)
-        # 4) Not overbought (RSI <= rsi_entry) and volume meets confirmation threshold
-        dipped = (l_now <= p_now * 1.003) or (c_prev <= p_now * 1.002)
+        # 2) Pullback & green stabilization bounce near short EMA
+        dipped = (l_now <= p_now * 1.002) or (c_prev <= p_now * 1.001)
         bounced = (c_now > o_now) and (c_now >= p_now * 0.999)
-        not_chasing = r_now <= rsi_entry
+
+        # 3) Measure pullback RSI BEFORE the bounce candle (solves green-bar vs low-RSI contradiction)
+        recent_rsi_vals = [x for x in (r_prev, r_prev2) if pd.notna(x)]
+        pre_bounce_rsi = min(recent_rsi_vals) if recent_rsi_vals else r_now
+        rsi_cap = min(74.0, float(rsi_entry) + 16.0)
+        not_chasing = (pre_bounce_rsi <= rsi_entry) and (r_now <= rsi_cap)
+
+        # 4) Volume floor (default 0.7 filters dead bars without killing healthy low-volume pullbacks)
         vol_ok = pd.isna(v_avg) or v_avg <= 0 or (v_now >= v_avg * vol_mult)
+
+        # 4b) Golden-cross launch entry: short EMA just crossed above trend EMA on a rising trend & green bar
+        # Captures V-shaped bear->bull trend reversals that surge without an immediate pullback
+        golden_launch = (
+            p_now > t_now
+            and pd.notna(p_prev) and pd.notna(t_prev) and p_prev <= t_prev
+            and c_now > p_now
+            and c_now > o_now
+            and t_now > t_prev
+            and r_now <= 76.0
+            and (pd.isna(v_avg) or v_avg <= 0 or v_now >= v_avg * max(0.8, vol_mult))
+        )
+
+        # 5) Confirmed trend break exit (2 consecutive closes below trend EMA, or short EMA death-cross below trend EMA)
+        two_bar_break = (
+            c_now < t_now
+            and pd.notna(t_prev) and c_prev < t_prev
+            and (pd.isna(t_prev2) or c_prev2 >= t_prev2)
+        )
+        ema_death_cross = (
+            p_now < t_now
+            and pd.notna(p_prev) and pd.notna(t_prev) and p_prev >= t_prev
+            and c_now < t_now
+        )
 
         if uptrend and dipped and bounced and not_chasing and vol_ok:
             events[i] = 1
-            event_reasons[i] = f"大方向向上，短线回踩均价线后企稳反弹（RSI={r_now:.0f}），低吸买入"
-        elif c_now < t_now and c_prev >= (t_prev if pd.notna(t_prev) else t_now):
+            event_reasons[i] = f"大方向走强，回踩均价线后收阳企稳（回调RSI={pre_bounce_rsi:.0f}→{r_now:.0f}），顺势低吸"
+        elif golden_launch:
+            events[i] = 1
+            event_reasons[i] = f"短线均价线上穿生命线形成金叉启动（RSI={r_now:.0f}），顺势抢占起涨波"
+        elif two_bar_break or ema_death_cross:
             events[i] = -1
-            event_reasons[i] = f"价格跌破大方向生命线（{t_now:,.2f}），趋势转弱离场"
+            event_reasons[i] = f"连续跌破大方向生命线（{t_now:,.2f}），确认趋势转弱离场"
 
     # Build clean reference target_positions (only for chart/backtest display)
     holding = 0

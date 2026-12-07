@@ -54,18 +54,18 @@ class FlagshipConfig:
     instrument: str = "BTC-USDT"
     bar: str = "5m"
     order_usdt: float = 1000.0
-    stop_loss_pct: float = 1.2
-    breakeven_trigger_pct: float = 0.8
-    breakeven_floor_pct: float = 0.2
-    trailing_trigger_pct: float = 1.5
-    trailing_drop_pct: float = 0.45
-    cooldown_minutes: int = 30
+    stop_loss_pct: float = 1.8
+    breakeven_trigger_pct: float = 1.2
+    breakeven_floor_pct: float = 0.35
+    trailing_trigger_pct: float = 2.0
+    trailing_drop_pct: float = 0.55
+    cooldown_minutes: int = 25
     params: dict[str, Any] = field(default_factory=lambda: {
-        "trend_ema": 50,
-        "pullback_ema": 13,
+        "trend_ema": 45,
+        "pullback_ema": 12,
         "rsi_period": 7,
-        "rsi_entry": 52,
-        "vol_mult": 1.0,
+        "rsi_entry": 55,
+        "vol_mult": 0.7,
     })
     enabled: bool = True
 

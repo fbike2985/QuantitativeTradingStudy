@@ -104,7 +104,7 @@ class AiConfigPayload(BaseModel):
     model: str = "gpt-6.2-astra"
     reasoning_effort: str = "high"
     interval_hours: int = Field(default=6, ge=2, le=24)
-    daily_limit: int = Field(default=4, ge=1, le=12)
+    daily_limit: int = Field(default=0, ge=0, le=99)
     auto_apply: bool = True
 
 
