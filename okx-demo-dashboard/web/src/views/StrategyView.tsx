@@ -24,12 +24,16 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
   const [beTrigger, setBeTrigger] = useState(current?.breakeven_trigger_pct || 0.8);
   const [beFloor, setBeFloor] = useState(current?.breakeven_floor_pct || 0.2);
   const [trTrigger, setTrTrigger] = useState(current?.trailing_trigger_pct || 1.5);
-  const [trDrop, setTrDrop] = useState(current?.trailing_drop_pct || 0.45);
-  const [cooldownMin, setCooldownMin] = useState(current?.cooldown_minutes ?? 30);
-  const [trendEma, setTrendEma] = useState(current?.params.trend_ema || 50);
-  const [pullbackEma, setPullbackEma] = useState(current?.params.pullback_ema || 13);
-  const [rsiEntry, setRsiEntry] = useState(current?.params.rsi_entry || 52);
-  const [volMult, setVolMult] = useState(current?.params.vol_mult || 1.0);
+  const [trDrop, setTrDrop] = useState(current?.trailing_drop_pct || 0.5);
+  const [cooldownMin, setCooldownMin] = useState(current?.cooldown_minutes ?? 20);
+  const [tpCooldownMin, setTpCooldownMin] = useState(current?.tp_cooldown_minutes ?? 15);
+  const [trendEma, setTrendEma] = useState(current?.params.trend_ema || 40);
+  const [pullbackEma, setPullbackEma] = useState(current?.params.pullback_ema || 11);
+  const [rsiEntry, setRsiEntry] = useState(current?.params.rsi_entry || 56);
+  const [volMult, setVolMult] = useState(current?.params.vol_mult || 0.65);
+  const [maxBiasPct, setMaxBiasPct] = useState(current?.params.max_bias_pct ?? 1.6);
+  const [htfFilter, setHtfFilter] = useState((current?.params.htf_filter ?? 1) === 1);
+  const [btLimit, setBtLimit] = useState(288);
 
   const [btLoading, setBtLoading] = useState(false);
   const [saveLoading, setSaveLoading] = useState(false);
@@ -42,16 +46,19 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
     rsi_period: 7,
     rsi_entry: rsiEntry,
     vol_mult: volMult,
+    max_bias_pct: maxBiasPct,
+    htf_filter: htfFilter ? 1 : 0,
   });
 
-  const handleBacktest = async () => {
+  const handleBacktest = async (overrideLimit?: number) => {
+    const useLimit = overrideLimit ?? btLimit;
     setBtLoading(true);
     setMsg(null);
     try {
       const res = await api.runBacktest({
         instrument,
         bar,
-        limit: 288,
+        limit: useLimit,
         params: buildParams(),
         initial_capital: 5000,
         order_usdt: orderUsdt,
@@ -61,6 +68,7 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         trailing_trigger_pct: trTrigger,
         trailing_drop_pct: trDrop,
         cooldown_minutes: cooldownMin,
+        tp_cooldown_minutes: tpCooldownMin,
       });
       setReport(res);
     } catch (e) {
@@ -87,10 +95,13 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
     setTrTrigger(current.trailing_trigger_pct);
     setTrDrop(current.trailing_drop_pct);
     setCooldownMin(current.cooldown_minutes);
+    setTpCooldownMin(current.tp_cooldown_minutes ?? 15);
     setTrendEma(current.params.trend_ema);
     setPullbackEma(current.params.pullback_ema);
     setRsiEntry(current.params.rsi_entry);
     setVolMult(current.params.vol_mult);
+    setMaxBiasPct(current.params.max_bias_pct ?? 1.6);
+    setHtfFilter((current.params.htf_filter ?? 1) === 1);
   }, [cfgKey]);
 
   const handleSave = async () => {
@@ -107,6 +118,7 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         trailing_trigger_pct: trTrigger,
         trailing_drop_pct: trDrop,
         cooldown_minutes: cooldownMin,
+        tp_cooldown_minutes: tpCooldownMin,
         params: buildParams(),
       });
       onFlagshipUpdated(next);
@@ -234,31 +246,63 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
           <div className="grid grid-cols-2 gap-3">
             <NumField label="硬止损线 (%)" help="亏这么多立刻割肉" value={stopLossPct} step={0.1} onChange={setStopLossPct} />
             <NumField label="止损冷静期 (分钟)" help="割肉后多久禁止再买" value={cooldownMin} step={5} onChange={setCooldownMin} />
+            <NumField label="止盈冷静期 (分钟)" help="止盈落袋后防高位秒接回" value={tpCooldownMin} step={5} onChange={setTpCooldownMin} />
             <NumField label="保本触发涨幅 (%)" help="涨到这开启保本盾" value={beTrigger} step={0.1} onChange={setBeTrigger} />
-            <NumField label="保本底线 (%)" help="最差守住这点利润" value={beFloor} step={0.1} onChange={setBeFloor} />
+            <NumField label="保本底线 (%)" help="最差守住这点利润" value={beFloor} step={0.05} onChange={setBeFloor} />
             <NumField label="追踪止盈触发 (%)" help="涨到这开始盯最高价" value={trTrigger} step={0.1} onChange={setTrTrigger} />
             <NumField label="最高点回撤卖出 (%)" help="从高点跌这么多落袋" value={trDrop} step={0.05} onChange={setTrDrop} />
           </div>
         </div>
 
         <div className="space-y-2.5 pt-2 border-t border-[var(--border-card)]">
-          <div className="text-xs font-semibold text-[var(--text-secondary)]">买点灵敏度设置</div>
+          <div className="text-xs font-semibold text-[var(--text-secondary)]">买点灵敏度与防追高门控</div>
           <div className="grid grid-cols-2 gap-3">
-            <NumField label="大方向生命线 (EMA)" help="默认 50，越大越稳" value={trendEma} step={5} onChange={setTrendEma} />
-            <NumField label="短线均价线 (EMA)" help="默认 13，回踩这里买" value={pullbackEma} step={1} onChange={setPullbackEma} />
-            <NumField label="低吸强弱上限 (RSI)" help="越低越保守，默认 52" value={rsiEntry} step={2} onChange={setRsiEntry} />
-            <NumField label="成交量倍数要求" help="1.0 = 不低于均量" value={volMult} step={0.1} onChange={setVolMult} />
+            <NumField label="大方向生命线 (EMA)" help="默认 40~45，越大越稳" value={trendEma} step={5} onChange={setTrendEma} />
+            <NumField label="短线均价线 (EMA)" help="默认 11~12，回踩这里买" value={pullbackEma} step={1} onChange={setPullbackEma} />
+            <NumField label="回调强弱上限 (RSI)" help="越低越保守，默认 55" value={rsiEntry} step={2} onChange={setRsiEntry} />
+            <NumField label="成交量倍数要求" help="默认 0.65，过滤死盘" value={volMult} step={0.05} onChange={setVolMult} />
+            <NumField label="防追高乖离上限 (%)" help="高于生命线超此值不追" value={maxBiasPct} step={0.1} onChange={setMaxBiasPct} />
+            <div className="flex flex-col justify-end pb-1">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                <input type="checkbox" checked={htfFilter} onChange={(e) => setHtfFilter(e.target.checked)} />
+                <span>开启 15 分钟大周期共振</span>
+              </label>
+              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">大周期阴跌时屏蔽假反弹</div>
+            </div>
           </div>
         </div>
 
         <div className="space-y-2 pt-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-[var(--text-secondary)]">回测历史窗口</span>
+            <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 border border-[var(--border-card)]">
+              {[
+                { val: 288, label: "近 24 小时 (288根)" },
+                { val: 720, label: "近 2.5 天 (720根)" },
+              ].map((opt) => (
+                <button
+                  key={opt.val}
+                  type="button"
+                  onClick={() => {
+                    setBtLimit(opt.val);
+                    handleBacktest(opt.val);
+                  }}
+                  className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                    btLimit === opt.val ? "bg-teal-600 text-white font-semibold" : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <button
-            onClick={handleBacktest}
+            onClick={() => handleBacktest()}
             disabled={btLoading}
             className="w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             <TrendingUp className="w-4 h-4" />
-            {btLoading ? "正在用最近 288 根短线数据测试…" : "1. 用历史数据测试这套参数"}
+            {btLoading ? `正在用最近 ${btLimit} 根短线数据测试…` : `1. 用最近 ${btLimit} 根历史数据测试这套参数`}
           </button>
           <button
             onClick={handleSave}

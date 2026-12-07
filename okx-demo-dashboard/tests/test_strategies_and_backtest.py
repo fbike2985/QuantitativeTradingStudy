@@ -224,3 +224,74 @@ def test_ai_review_auto_optimizes_both_manual_and_scheduled(tmp_path, monkeypatc
     st2 = reviewer.trigger_review(trigger_kind="scheduled")
     assert st2["logs"][0]["applied"] is True
     assert st2["logs"][0]["trigger_kind"] == "定时复盘"
+
+
+def test_anti_chase_bias_and_tp_cooldown():
+    up = _make_uptrend_pullback_candles(200)
+    # Very tight bias cap (0.6%) should block overextended buy signals compared to wide cap (4.0%)
+    ev_loose = evaluate_strategy(up, "flagship_short", {"max_bias_pct": 4.0, "htf_filter": 0}, bar="5m")
+    ev_tight = evaluate_strategy(up, "flagship_short", {"max_bias_pct": 0.6, "htf_filter": 0}, bar="5m")
+    assert sum(1 for e in ev_loose["events"] if e == 1) >= sum(1 for e in ev_tight["events"] if e == 1)
+    assert "atr_pct" in ev_loose["summary"]
+    assert "htf_bullish" in ev_loose["summary"]
+
+    # Backtester respects tp_cooldown_bars without error
+    bt = run_backtest(
+        candles=up,
+        bar="5m",
+        params={"max_bias_pct": 1.6, "htf_filter": 1},
+        stop_loss_pct=1.6,
+        breakeven_trigger_pct=1.0,
+        breakeven_floor_pct=0.35,
+        trailing_trigger_pct=1.8,
+        trailing_drop_pct=0.5,
+        cooldown_bars=4,
+        tp_cooldown_bars=3,
+    )
+    assert bt["candle_count"] == 200
+    assert bt["metrics"]["max_drawdown_pct"] <= 0.0
+
+
+def test_htf_15m_gate_blocks_bear_bounce_without_lookahead():
+    # Create 240 bars of steep downtrend followed by a tiny 10-bar dead-cat bounce
+    idx = pd.date_range("2026-12-01 00:00", periods=250, freq="5min", tz="UTC")
+    prices = np.concatenate([np.linspace(55000, 48000, 235), np.linspace(48000, 48900, 15)])
+    close = pd.Series(prices, index=idx, dtype=float)
+    open_s = close.shift(1).fillna(close.iloc[0])
+    df = pd.DataFrame({
+        "开盘": open_s,
+        "最高": np.maximum(open_s, close) * 1.002,
+        "最低": np.minimum(open_s, close) * 0.998,
+        "收盘": close,
+        "volume": [150.0] * len(idx),
+        "amount": close * 150.0,
+    }, index=idx)
+    ev = evaluate_strategy(df, "flagship_short", {"trend_ema": 25, "pullback_ema": 8, "htf_filter": 1}, bar="5m")
+    assert ev["summary"]["htf_bullish"] is False
+    assert all(e != 1 for e in ev["events"][-15:])
+
+
+def test_ai_reviewer_walk_forward_train_val_scoring(tmp_path, monkeypatch):
+    import ai_reviewer
+    from strategy_runner import FlagshipEngine
+
+    db_path = tmp_path / "ai_wf.sqlite3"
+    engine = FlagshipEngine(database=db_path)
+    monkeypatch.setattr(ai_reviewer, "flagship", engine)
+    reviewer = ai_reviewer.AiReviewer(database=db_path)
+    reviewer.update_config(ai_reviewer.AiReviewConfig(
+        mode="auto", enabled=True, provider="deepseek", base_url="https://api.deepseek.com/v1",
+        model="deepseek-flash", reasoning_effort="standard", interval_hours=4, daily_limit=0, auto_apply=True,
+    ))
+    long_candles = _make_uptrend_pullback_candles(420)
+    monkeypatch.setattr(ai_reviewer, "load_ai_key", lambda: "sk-deepseek-dummy")
+    monkeypatch.setattr(ai_reviewer, "load_site_and_credentials", lambda: ("全球站 · www.okx.com", None))
+    monkeypatch.setattr(ai_reviewer, "closed_candles", lambda site, inst, bar="5m", limit=720: long_candles)
+    monkeypatch.setattr(ai_reviewer, "call_llm", lambda **kw: {
+        "text": '{"diagnosis": "样本外验证测试", "should_update": true, "changes_summary": "双段验证优化", "suggested": {"trend_ema": 40, "pullback_ema": 11, "rsi_entry": 56, "vol_mult": 0.65, "max_bias_pct": 1.6, "htf_filter": 1, "stop_loss_pct": 1.6, "breakeven_trigger_pct": 1.05, "breakeven_floor_pct": 0.35, "trailing_trigger_pct": 1.8, "trailing_drop_pct": 0.5, "cooldown_minutes": 20, "tp_cooldown_minutes": 15}}',
+        "input_tokens": 600, "output_tokens": 220, "reasoning_tokens": 0, "total_tokens": 820,
+    })
+
+    st = reviewer.trigger_review(trigger_kind="manual")
+    assert st["logs"][0]["applied"] is True
+    assert "训练" in st["logs"][0]["new_score_text"] and "验证" in st["logs"][0]["new_score_text"]

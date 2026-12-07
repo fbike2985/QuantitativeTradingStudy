@@ -60,12 +60,15 @@ class FlagshipConfig:
     trailing_trigger_pct: float = 2.0
     trailing_drop_pct: float = 0.55
     cooldown_minutes: int = 25
+    tp_cooldown_minutes: int = 15
     params: dict[str, Any] = field(default_factory=lambda: {
         "trend_ema": 45,
         "pullback_ema": 12,
         "rsi_period": 7,
         "rsi_entry": 55,
         "vol_mult": 0.7,
+        "max_bias_pct": 1.6,
+        "htf_filter": 1,
     })
     enabled: bool = True
 
@@ -82,6 +85,7 @@ class FlagshipConfig:
         self.trailing_trigger_pct = max(self.breakeven_trigger_pct, min(20.0, round(float(self.trailing_trigger_pct), 2)))
         self.trailing_drop_pct = max(0.15, min(5.0, round(float(self.trailing_drop_pct), 2)))
         self.cooldown_minutes = max(0, min(240, int(self.cooldown_minutes)))
+        self.tp_cooldown_minutes = max(0, min(120, int(self.tp_cooldown_minutes)))
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -96,6 +100,7 @@ class FlagshipConfig:
             "trailing_trigger_pct": self.trailing_trigger_pct,
             "trailing_drop_pct": self.trailing_drop_pct,
             "cooldown_minutes": self.cooldown_minutes,
+            "tp_cooldown_minutes": self.tp_cooldown_minutes,
             "params": self.params,
             "enabled": self.enabled,
         }
@@ -315,8 +320,9 @@ class FlagshipEngine:
             breakeven_trigger_pct=float(raw.get("breakeven_trigger_pct", 0.8)),
             breakeven_floor_pct=float(raw.get("breakeven_floor_pct", 0.2)),
             trailing_trigger_pct=float(raw.get("trailing_trigger_pct", 1.5)),
-            trailing_drop_pct=float(raw.get("trailing_drop_pct", 0.45)),
-            cooldown_minutes=int(raw.get("cooldown_minutes", 30)),
+            trailing_drop_pct=float(raw.get("trailing_drop_pct", 0.55)),
+            cooldown_minutes=int(raw.get("cooldown_minutes", 25)),
+            tp_cooldown_minutes=int(raw.get("tp_cooldown_minutes", 15)),
             params=raw.get("params") or {},
             enabled=bool(raw.get("enabled", True)),
         ).normalized()
@@ -423,12 +429,12 @@ class FlagshipEngine:
             self._reconcile(site, creds, pending)
             return
 
-        candles = closed_candles(site, cfg.instrument, bar=cfg.bar, limit=180)
+        candles = closed_candles(site, cfg.instrument, bar=cfg.bar, limit=240)
         if len(candles) < 60:
             self._update_runtime(status_text="历史 K 线样本不足，等待交易所补充数据。")
             return
 
-        ev = evaluate_strategy(candles, "flagship_short", cfg.params)
+        ev = evaluate_strategy(candles, "flagship_short", cfg.params, bar=cfg.bar)
         last_ts = candles.index[-1]
         candle_key = f"{cfg.bar}:{last_ts.strftime('%Y-%m-%dT%H:%MZ')}"
         last_close = float(candles["收盘"].iloc[-1])
@@ -475,6 +481,7 @@ class FlagshipEngine:
             )
             if should_sell:
                 exit_key = f"{candle_key}:exit:{utc_now().strftime('%H%M%S')}"
+                is_tp = (not is_sl) and ("追踪止盈" in sell_reason or "保本" in sell_reason)
                 self._submit_order(
                     site=site,
                     credentials=creds,
@@ -484,6 +491,7 @@ class FlagshipEngine:
                     owned=owned,
                     reason=sell_reason,
                     is_stop_loss=is_sl,
+                    is_take_profit=is_tp,
                 )
                 return
 
@@ -508,16 +516,24 @@ class FlagshipEngine:
             with journal(self.database) as db:
                 db.execute("UPDATE flagship_state SET peak_price=0 WHERE id=1")
 
-        # Check stop-loss cooldown
+        # Check stop-loss / take-profit cooldown
         if cooldown_str:
+            cd_kind, cd_iso = ("sl", cooldown_str)
+            if "|" in cooldown_str:
+                cd_kind, cd_iso = cooldown_str.split("|", 1)
             try:
-                cd_dt = datetime.fromisoformat(cooldown_str)
+                cd_dt = datetime.fromisoformat(cd_iso)
                 remaining = (cd_dt - utc_now()).total_seconds()
                 if remaining > 0:
                     mins = int((remaining + 59) // 60)
-                    self._update_runtime(
-                        status_text=f"刚触发过止损，冷静期还剩 {mins} 分钟（期间禁止买入，彻底防止连续接飞刀）。"
-                    )
+                    if cd_kind == "tp":
+                        self._update_runtime(
+                            status_text=f"刚止盈落袋，休整冷静期还剩 {mins} 分钟（防止高位立刻接回筹码）。"
+                        )
+                    else:
+                        self._update_runtime(
+                            status_text=f"刚触发过止损，冷静期还剩 {mins} 分钟（期间禁止买入，彻底防止连续接飞刀）。"
+                        )
                     return
             except ValueError:
                 pass
@@ -548,6 +564,7 @@ class FlagshipEngine:
         owned: Decimal,
         reason: str,
         is_stop_loss: bool,
+        is_take_profit: bool = False,
     ) -> None:
         base_ccy, quote_ccy = cfg.instrument.split("-")
         with closing(demo_client(site, credentials)) as client:
@@ -608,7 +625,12 @@ class FlagshipEngine:
                 if side == "buy":
                     db.execute("UPDATE flagship_state SET last_buy_candle=?, peak_price=0 WHERE id=1", (candle_key,))
                 else:
-                    cd_until = (utc_now() + timedelta(minutes=cfg.cooldown_minutes)).isoformat() if (is_stop_loss and cfg.cooldown_minutes > 0) else ""
+                    if is_stop_loss and cfg.cooldown_minutes > 0:
+                        cd_until = f"sl|{(utc_now() + timedelta(minutes=cfg.cooldown_minutes)).isoformat()}"
+                    elif is_take_profit and cfg.tp_cooldown_minutes > 0:
+                        cd_until = f"tp|{(utc_now() + timedelta(minutes=cfg.tp_cooldown_minutes)).isoformat()}"
+                    else:
+                        cd_until = ""
                     db.execute("UPDATE flagship_state SET peak_price=0, cooldown_until=? WHERE id=1", (cd_until,))
                 pending = _open_order(db)
 
@@ -666,11 +688,16 @@ class FlagshipEngine:
             ledger = compute_ledger(db, cfg.instrument)
 
         cooldown_remaining_min = 0
+        cooldown_kind = ""
         if cooldown_str:
+            raw_kind, raw_iso = ("sl", cooldown_str)
+            if "|" in cooldown_str:
+                raw_kind, raw_iso = cooldown_str.split("|", 1)
             try:
-                rem = (datetime.fromisoformat(cooldown_str) - utc_now()).total_seconds()
+                rem = (datetime.fromisoformat(raw_iso) - utc_now()).total_seconds()
                 if rem > 0:
                     cooldown_remaining_min = int((rem + 59) // 60)
+                    cooldown_kind = raw_kind
             except ValueError:
                 pass
 
@@ -729,6 +756,7 @@ class FlagshipEngine:
             "checked_bj": rt["checked_bj"],
             "summary": rt["summary"],
             "cooldown_remaining_min": cooldown_remaining_min,
+            "cooldown_kind": cooldown_kind,
             "holding": qty > 0,
             "position_qty": round(qty, 6),
             "cost_basis_usd": round(cost_basis, 2),

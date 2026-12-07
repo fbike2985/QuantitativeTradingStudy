@@ -372,6 +372,20 @@ export function OverviewView({
                   大方向：{f.summary.trend}
                 </span>
               )}
+              {f?.summary?.htf_label && (
+                <span
+                  className={`text-xs px-2 py-0.5 rounded-full ${
+                    f.summary.htf_bullish ? "bg-teal-500/15 text-teal-400" : "bg-rose-500/15 text-rose-400"
+                  }`}
+                >
+                  {f.summary.htf_label}大周期：{f.summary.htf_bullish ? "放行" : "避险"}
+                </span>
+              )}
+              {typeof f?.summary?.atr_pct === "number" && f.summary.atr_pct > 0 && (
+                <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] tabular-nums">
+                  波动 ATR {f.summary.atr_pct.toFixed(2)}%
+                </span>
+              )}
               {f?.checked_bj && <span className="text-[11px] text-[var(--text-muted)]">上次检查 {f.checked_bj}</span>}
             </div>
             <h2 className="text-base sm:text-lg font-bold">{f?.status_text || "正在连接策略引擎…"}</h2>
@@ -431,12 +445,22 @@ export function OverviewView({
           </div>
         )}
 
-        {/* Cooldown Banner */}
+        {/* Cooldown Banner (Stop-Loss or Take-Profit) */}
         {(f?.cooldown_remaining_min || 0) > 0 && (
           <div className="subtle-box p-3 flex items-center gap-2 text-xs text-amber-400 border-amber-500/30">
             <Clock className="w-4 h-4 shrink-0" />
             <span>
-              <strong>止损冷静期生效中（还剩 {f?.cooldown_remaining_min} 分钟）</strong>：刚触发止损后强制暂停买入，彻底杜绝“刚割肉又秒买回接飞刀”。
+              {f?.cooldown_kind === "tp" ? (
+                <>
+                  <strong>止盈休整冷静期生效中（还剩 {f?.cooldown_remaining_min} 分钟）</strong>
+                  ：刚刚落袋为安，短暂休整防止高位立刻接回筹码。
+                </>
+              ) : (
+                <>
+                  <strong>止损冷静期生效中（还剩 {f?.cooldown_remaining_min} 分钟）</strong>
+                  ：刚触发止损后强制暂停买入，彻底杜绝“刚割肉又秒买回接飞刀”。
+                </>
+              )}
             </span>
           </div>
         )}

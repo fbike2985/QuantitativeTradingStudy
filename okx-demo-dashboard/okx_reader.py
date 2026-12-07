@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
+from threading import Lock
 import time
 import urllib.request
 import json
@@ -27,6 +28,8 @@ BARS = {
 INTERNAL_BARS = set(BARS) | {"1H", "1D", "1Dutc"}
 
 _FX_CACHE = {"rate": 7.25, "ts": 0.0, "source": "参考汇率"}
+_CANDLE_CACHE: dict[tuple[str, str, str, int], tuple[float, pd.DataFrame]] = {}
+_CACHE_LOCK = Lock()
 
 
 def usd_cny_rate() -> dict:
@@ -134,44 +137,67 @@ def demo_client(site, credentials=None):
 
 
 def closed_candles(site, instrument, bar="1H", limit=120):
-    """Fetch up to `limit` confirmed closed candles (supports >100 via pagination)."""
+    """Fetch up to `limit` confirmed closed candles (supports up to 900 via pagination + 502 retry/cache)."""
     if bar not in INTERNAL_BARS:
         bar = "5m"
-    target = max(20, min(int(limit), 300))
-    collected = []
-    after = None
-    with closing(demo_client(site)) as client:
-        while len(collected) < target:
-            batch = min(100, target - len(collected) + 5)
-            params = {"instId": instrument, "bar": bar, "limit": str(batch)}
-            if after is not None:
-                params["after"] = str(after)
-            reply = client.public_get_market_candles(params)
-            data = reply.get("data") or []
-            if not data:
-                break
-            for row in data:
-                if len(row) >= 9 and str(row[8]) == "1":
-                    collected.append([
-                        int(row[0]),
-                        *(float(value) for value in row[1:5]),
-                        float(row[5]),
-                        float(row[7]),
-                    ])
-            oldest_ts = min(int(row[0]) for row in data)
-            if after is not None and oldest_ts >= after:
-                break
-            after = oldest_ts
-            if len(data) < batch:
-                break
-    candles = pd.DataFrame(collected, columns=["日期", "开盘", "最高", "最低", "收盘", "volume", "amount"])
-    if candles.empty:
-        return candles
-    candles["日期"] = pd.to_datetime(candles["日期"], unit="ms", utc=True)
-    candles = candles.sort_values("日期").drop_duplicates("日期").tail(target).set_index("日期")
-    candles["MA5"] = candles["收盘"].rolling(5).mean()
-    candles["MA20"] = candles["收盘"].rolling(20).mean()
-    return candles
+    target = max(20, min(int(limit), 900))
+    cache_key = (site, instrument, bar, target)
+    now = time.time()
+    with _CACHE_LOCK:
+        cached = _CANDLE_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < 6.0:
+            return cached[1].copy()
+
+    last_exc = None
+    for attempt in range(2):
+        try:
+            collected = []
+            after = None
+            with closing(demo_client(site)) as client:
+                while len(collected) < target:
+                    batch = min(100, target - len(collected) + 5)
+                    params = {"instId": instrument, "bar": bar, "limit": str(batch)}
+                    if after is not None:
+                        params["after"] = str(after)
+                    reply = client.public_get_market_candles(params)
+                    data = reply.get("data") or []
+                    if not data:
+                        break
+                    for row in data:
+                        if len(row) >= 9 and str(row[8]) == "1":
+                            collected.append([
+                                int(row[0]),
+                                *(float(value) for value in row[1:5]),
+                                float(row[5]),
+                                float(row[7]),
+                            ])
+                    oldest_ts = min(int(row[0]) for row in data)
+                    if after is not None and oldest_ts >= after:
+                        break
+                    after = oldest_ts
+                    if len(data) < batch:
+                        break
+            candles = pd.DataFrame(collected, columns=["日期", "开盘", "最高", "最低", "收盘", "volume", "amount"])
+            if candles.empty:
+                return candles
+            candles["日期"] = pd.to_datetime(candles["日期"], unit="ms", utc=True)
+            candles = candles.sort_values("日期").drop_duplicates("日期").tail(target).set_index("日期")
+            candles["MA5"] = candles["收盘"].rolling(5).mean()
+            candles["MA20"] = candles["收盘"].rolling(20).mean()
+            with _CACHE_LOCK:
+                _CANDLE_CACHE[cache_key] = (time.time(), candles.copy())
+            return candles
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+
+    # Fallback to slightly stale cache (<=120s) on transient OKX 502 / network hiccups
+    with _CACHE_LOCK:
+        cached = _CANDLE_CACHE.get(cache_key)
+        if cached and (time.time() - cached[0]) <= 120.0:
+            return cached[1].copy()
+    raise last_exc
 
 
 def latest_closed_hour(candles, now, count=20):

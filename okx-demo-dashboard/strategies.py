@@ -29,6 +29,8 @@ STRATEGIES: dict[str, dict[str, Any]] = {
             {"key": "rsi_period", "label": "短线强弱周期 (RSI)", "type": "int", "default": 7, "min": 4, "max": 21, "step": 1, "help": "衡量短线回调是否充分"},
             {"key": "rsi_entry", "label": "回调强弱上限", "type": "int", "default": 55, "min": 30, "max": 72, "step": 2, "help": "回踩阶段（前两根 K 线）RSI 须曾回落到此值以下，且当前不超买追高"},
             {"key": "vol_mult", "label": "量能确认倍数", "type": "float", "default": 0.7, "min": 0.3, "max": 2.0, "step": 0.05, "help": "反弹 K 线成交量须不低于近 20 根均量的该倍数（默认 0.7 避免误杀缩量企稳）"},
+            {"key": "max_bias_pct", "label": "防追高乖离上限 (%)", "type": "float", "default": 1.6, "min": 0.6, "max": 4.0, "step": 0.1, "help": "价格高出大方向生命线超过此百分比时禁止高位接盘"},
+            {"key": "htf_filter", "label": "大周期共振保护 (15m)", "type": "int", "default": 1, "min": 0, "max": 1, "step": 1, "help": "1=开启（大周期陡跌时屏蔽 5 分钟死猫跳），0=关闭"},
         ],
     },
 }
@@ -91,12 +93,43 @@ def _compute_rsi(close: pd.Series, period: int) -> pd.Series:
     return rsi.where(avg_loss != 0, 100.0).where(avg_gain.notna())
 
 
+def _compute_atr_pct(candles: pd.DataFrame, period: int = 14) -> pd.Series:
+    close = _col(candles, "收盘", "close")
+    high = _col(candles, "最高", "high")
+    low = _col(candles, "最低", "low")
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / period, min_periods=min(period, max(2, len(close))), adjust=False).mean()
+    return (atr / close.replace(0.0, float("nan")) * 100.0).fillna(0.0)
+
+
+def _compute_htf_gate(candles: pd.DataFrame, bar: str = "5m") -> tuple[pd.Series, str]:
+    """Build strictly no-lookahead higher-timeframe trend gate via local resampling (0 extra API calls)."""
+    close = _col(candles, "收盘", "close")
+    rule_map = {"1m": ("5min", "5 分钟"), "3m": ("15min", "15 分钟"), "5m": ("15min", "15 分钟"), "15m": ("1h", "1 小时")}
+    rule, label = rule_map.get(bar, ("15min", "15 分钟"))
+    if not isinstance(candles.index, pd.DatetimeIndex) or len(candles) < 45:
+        return pd.Series(True, index=candles.index), label
+    # label='right', closed='left' stamps each completed HTF candle at its closing boundary -> zero lookahead
+    htf_close = close.resample(rule, label="right", closed="left").last().dropna()
+    if len(htf_close) < 18:
+        return pd.Series(True, index=candles.index), label
+    htf_ema = htf_close.ewm(span=25, adjust=False, min_periods=15).mean()
+    htf_ok = (htf_close >= htf_ema * 0.999) & (htf_ema >= htf_ema.shift(2) * 0.9992)
+    aligned = htf_ok.reindex(candles.index, method="ffill").fillna(True).astype(bool)
+    return aligned, label
+
+
 def evaluate_strategy(
     candles: pd.DataFrame,
     strategy_id: str = "flagship_short",
     params: dict[str, Any] | None = None,
+    bar: str = "5m",
 ) -> dict[str, Any]:
-    """Evaluate the single flagship short-term strategy with strict event-driven entries."""
+    """Evaluate the single flagship short-term strategy with HTF gate, bias cap, and event-driven entries."""
     strategy_id = "flagship_short"
     clean_params = normalize_params(strategy_id, params)
     close = _col(candles, "收盘", "close")
@@ -111,11 +144,15 @@ def evaluate_strategy(
     rsi_n = clean_params["rsi_period"]
     rsi_entry = clean_params["rsi_entry"]
     vol_mult = clean_params["vol_mult"]
+    max_bias_pct = float(clean_params["max_bias_pct"])
+    htf_filter = bool(clean_params["htf_filter"])
 
     trend_ema = close.ewm(span=trend_n, adjust=False, min_periods=trend_n).mean()
     pull_ema = close.ewm(span=pull_n, adjust=False, min_periods=pull_n).mean()
     rsi_s = _compute_rsi(close, rsi_n)
     vol_ma = volume.rolling(20, min_periods=5).mean()
+    atr_pct_s = _compute_atr_pct(candles, 14)
+    htf_gate_s, htf_label = _compute_htf_gate(candles, bar=bar)
 
     overlays = [
         {"name": f"短线均价线 (EMA{pull_n})", "color": "#38BDF8", "data": [_clean_float(v) for v in pull_ema]},
@@ -182,6 +219,11 @@ def evaluate_strategy(
             and (pd.isna(v_avg) or v_avg <= 0 or v_now >= v_avg * max(0.8, vol_mult))
         )
 
+        # 4c) Anti-chase overextension bias cap & higher-timeframe (15m) trend resonance gate
+        bias_pct = ((c_now - t_now) / t_now * 100.0) if t_now > 0 else 0.0
+        bias_ok = bias_pct <= max_bias_pct
+        htf_ok = (not htf_filter) or bool(htf_gate_s.iloc[i])
+
         # 5) Confirmed trend break exit (2 consecutive closes below trend EMA, or short EMA death-cross below trend EMA)
         two_bar_break = (
             c_now < t_now
@@ -194,10 +236,10 @@ def evaluate_strategy(
             and c_now < t_now
         )
 
-        if uptrend and dipped and bounced and not_chasing and vol_ok:
+        if uptrend and dipped and bounced and not_chasing and vol_ok and bias_ok and htf_ok:
             events[i] = 1
             event_reasons[i] = f"大方向走强，回踩均价线后收阳企稳（回调RSI={pre_bounce_rsi:.0f}→{r_now:.0f}），顺势低吸"
-        elif golden_launch:
+        elif golden_launch and bias_ok and htf_ok:
             events[i] = 1
             event_reasons[i] = f"短线均价线上穿生命线形成金叉启动（RSI={r_now:.0f}），顺势抢占起涨波"
         elif two_bar_break or ema_death_cross:
@@ -245,8 +287,11 @@ def evaluate_strategy(
         t_last = float(trend_ema.iloc[-1])
         p_last = float(pull_ema.iloc[-1])
         r_last = float(rsi_s.iloc[-1]) if pd.notna(rsi_s.iloc[-1]) else 50.0
+        atr_last = float(atr_pct_s.iloc[-1]) if len(atr_pct_s) else 0.0
+        htf_bullish = bool(htf_gate_s.iloc[-1]) if len(htf_gate_s) else True
         dist_pct = (c_last - t_last) / t_last * 100.0
         bullish = c_last > t_last
+        overextended = dist_pct > max_bias_pct
         fresh_buy = events[-1] == 1
         fresh_sell = events[-1] == -1
 
@@ -267,18 +312,34 @@ def evaluate_strategy(
             trend_label = "趋势转弱"
             headline = "刚跌破生命线，策略触发风控离场"
             explanation = f"价格跌穿生命线（${t_last:,.2f}），短线趋势走坏，卖出保护本金。"
+        elif htf_filter and not htf_bullish:
+            trend_label = "大周期偏弱"
+            headline = f"{htf_label}大周期仍偏弱，正在拦截短线假反弹保护本金"
+            explanation = (
+                f"虽然短线价格暂在生命线（${t_last:,.2f}）上方 +{dist_pct:.2f}%，但 {htf_label} 大周期趋势尚未走稳，策略暂停追买防死猫跳。"
+            )
+        elif overextended:
+            trend_label = "高位防追"
+            headline = f"短线已偏离生命线 +{dist_pct:.2f}%（超上限 {max_bias_pct:.1f}%），禁止高位接盘"
+            explanation = (
+                f"当前价格（${c_last:,.2f}）已大幅高于生命线（${t_last:,.2f}），防追高门控已自动拦截买单，等价格回落靠近均价线（${p_last:,.2f}）再找机会。"
+            )
         else:
             trend_label = "偏强上涨"
             headline = "大方向偏涨，正在耐心等待回调低吸好机会"
             explanation = (
-                f"当前价格（${c_last:,.2f}）高于生命线（${t_last:,.2f}）+{dist_pct:.2f}%，大方向安全。"
+                f"当前价格（${c_last:,.2f}）高于生命线（${t_last:,.2f}）+{dist_pct:.2f}%，{htf_label}大周期同步放行。"
                 f"策略不盲目追高，等回踩均价线（${p_last:,.2f}）企稳后再买。"
             )
 
         summary = {
             "trend": trend_label,
-            "trend_bullish": bullish,
-            "action": "触发买点" if fresh_buy else ("趋势离场" if fresh_sell else ("允许做多" if bullish else "空仓避险")),
+            "trend_bullish": bullish and (not htf_filter or htf_bullish),
+            "htf_bullish": htf_bullish,
+            "htf_label": htf_label,
+            "atr_pct": round(atr_last, 2),
+            "bias_pct": round(dist_pct, 2),
+            "action": "触发买点" if fresh_buy else ("趋势离场" if fresh_sell else ("允许做多" if (bullish and not overextended and (not htf_filter or htf_bullish)) else "空仓避险")),
             "headline": headline,
             "explanation": explanation,
             "last_signal": signals[-1] if signals else None,

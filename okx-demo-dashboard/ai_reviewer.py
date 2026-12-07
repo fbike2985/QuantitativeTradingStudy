@@ -185,35 +185,43 @@ def _score_backtest(metrics: dict[str, Any]) -> float:
     return pnl * 1.0 - dd * 12.0 + sharpe * 5.0 + activity_penalty
 
 
-def _build_candidate_leaderboard(candles, f_cfg: FlagshipConfig, bar_mins: int) -> list[dict[str, Any]]:
-    """Run diverse local parameter candidates + neighborhood mutations in <0.3s so AI optimizes from real evidence."""
-    cp = dict(f_cfg.params)
-    t_cur = int(cp.get("trend_ema", 45))
-    p_cur = int(cp.get("pullback_ema", 12))
-    r_cur = int(cp.get("rsi_entry", 55))
-    v_cur = float(cp.get("vol_mult", 0.7))
-    presets = [
-        ("当前参数基准", dict(cp), f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
-        ("微调·更灵敏低吸", {"trend_ema": max(25, t_cur - 5), "pullback_ema": max(7, p_cur - 1), "rsi_period": 7, "rsi_entry": min(64, r_cur + 2), "vol_mult": max(0.45, round(v_cur - 0.05, 2))}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
-        ("微调·更稳健过滤", {"trend_ema": min(90, t_cur + 5), "pullback_ema": min(25, p_cur + 1), "rsi_period": 7, "rsi_entry": max(42, r_cur - 2), "vol_mult": min(1.5, round(v_cur + 0.05, 2))}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes),
-        ("微调·更宽追踪吃大波", dict(cp), min(2.4, round(f_cfg.stop_loss_pct + 0.2, 2)), min(1.5, round(f_cfg.breakeven_trigger_pct + 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), min(2.8, round(f_cfg.trailing_trigger_pct + 0.25, 2)), min(0.8, round(f_cfg.trailing_drop_pct + 0.05, 2)), f_cfg.cooldown_minutes),
-        ("微调·更早保本锁利", dict(cp), max(1.2, round(f_cfg.stop_loss_pct - 0.2, 2)), max(0.8, round(f_cfg.breakeven_trigger_pct - 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), max(1.4, round(f_cfg.trailing_trigger_pct - 0.2, 2)), max(0.4, round(f_cfg.trailing_drop_pct - 0.05, 2)), f_cfg.cooldown_minutes),
-        ("旗舰均衡推荐", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 55, "vol_mult": 0.7}, 1.8, 1.2, 0.35, 2.0, 0.55, 25),
-        ("敏捷顺势低吸", {"trend_ema": 40, "pullback_ema": 11, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.65}, 1.8, 1.2, 0.35, 2.0, 0.55, 20),
-        ("快节奏抓波段", {"trend_ema": 35, "pullback_ema": 10, "rsi_period": 7, "rsi_entry": 58, "vol_mult": 0.6}, 1.6, 1.0, 0.3, 1.8, 0.5, 20),
-        ("稳健趋势波段", {"trend_ema": 50, "pullback_ema": 13, "rsi_period": 7, "rsi_entry": 54, "vol_mult": 0.75}, 2.0, 1.3, 0.4, 2.2, 0.6, 30),
-        ("精选缩量企稳", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 52, "vol_mult": 0.55}, 1.8, 1.1, 0.35, 1.9, 0.55, 25),
-        ("宽松震荡低吸", {"trend_ema": 30, "pullback_ema": 9, "rsi_period": 7, "rsi_entry": 62, "vol_mult": 0.55}, 1.6, 1.0, 0.3, 1.7, 0.5, 15),
-        ("严控回撤防守", {"trend_ema": 60, "pullback_ema": 15, "rsi_period": 7, "rsi_entry": 50, "vol_mult": 0.85}, 1.5, 1.0, 0.35, 1.8, 0.5, 35),
-        ("宽止损防毛刺", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.7}, 2.2, 1.4, 0.4, 2.4, 0.65, 30),
-        ("短线高频试探", {"trend_ema": 25, "pullback_ema": 8, "rsi_period": 7, "rsi_entry": 60, "vol_mult": 0.6}, 1.5, 0.9, 0.3, 1.6, 0.45, 15),
-    ]
-    board: list[dict[str, Any]] = []
-    for label, p, sl, be_t, be_f, tr_t, tr_d, cd in presets:
-        bt = run_backtest(
-            candles=candles,
+def _walk_forward_eval(
+    candles,
+    f_cfg: FlagshipConfig,
+    params: dict[str, Any],
+    sl: float,
+    be_t: float,
+    be_f: float,
+    tr_t: float,
+    tr_d: float,
+    cd_min: int,
+    tp_cd_min: int,
+    bar_mins: int,
+) -> dict[str, Any]:
+    """Walk-Forward Train (60%) + Validation (40%) scoring to prevent 24h overfitting."""
+    cd_bars = max(0, int(round(cd_min / bar_mins)))
+    tp_cd_bars = max(0, int(round(tp_cd_min / bar_mins)))
+    bt_full = run_backtest(
+        candles=candles,
+        strategy_id="flagship_short",
+        params=params,
+        bar=f_cfg.bar,
+        initial_capital=5000.0,
+        order_usdt=f_cfg.order_usdt,
+        stop_loss_pct=sl,
+        breakeven_trigger_pct=be_t,
+        breakeven_floor_pct=be_f,
+        trailing_trigger_pct=tr_t,
+        trailing_drop_pct=tr_d,
+        cooldown_bars=cd_bars,
+        tp_cooldown_bars=tp_cd_bars,
+    )
+    if len(candles) >= 360:
+        split = int(len(candles) * 0.6)
+        bt_train = run_backtest(
+            candles=candles.iloc[:split],
             strategy_id="flagship_short",
-            params=p,
+            params=params,
             bar=f_cfg.bar,
             initial_capital=5000.0,
             order_usdt=f_cfg.order_usdt,
@@ -222,12 +230,76 @@ def _build_candidate_leaderboard(candles, f_cfg: FlagshipConfig, bar_mins: int) 
             breakeven_floor_pct=be_f,
             trailing_trigger_pct=tr_t,
             trailing_drop_pct=tr_d,
-            cooldown_bars=max(0, int(round(cd / bar_mins))),
+            cooldown_bars=cd_bars,
+            tp_cooldown_bars=tp_cd_bars,
         )
-        m = bt["metrics"]
-        board.append({
+        bt_val = run_backtest(
+            candles=candles.iloc[split:],
+            strategy_id="flagship_short",
+            params=params,
+            bar=f_cfg.bar,
+            initial_capital=5000.0,
+            order_usdt=f_cfg.order_usdt,
+            stop_loss_pct=sl,
+            breakeven_trigger_pct=be_t,
+            breakeven_floor_pct=be_f,
+            trailing_trigger_pct=tr_t,
+            trailing_drop_pct=tr_d,
+            cooldown_bars=cd_bars,
+            tp_cooldown_bars=tp_cd_bars,
+        )
+        s_tr = _score_backtest(bt_train["metrics"])
+        s_va = _score_backtest(bt_val["metrics"])
+        wf_score = 0.4 * s_tr + 0.6 * s_va - 0.25 * abs(s_tr - s_va)
+        return {
+            "score": round(wf_score, 2),
+            "walk_forward": True,
+            "full": bt_full,
+            "train_metrics": bt_train["metrics"],
+            "val_metrics": bt_val["metrics"],
+        }
+    return {
+        "score": round(_score_backtest(bt_full["metrics"]), 2),
+        "walk_forward": False,
+        "full": bt_full,
+        "train_metrics": None,
+        "val_metrics": None,
+    }
+
+
+def _build_candidate_leaderboard(candles, f_cfg: FlagshipConfig, bar_mins: int) -> list[dict[str, Any]]:
+    """Run diverse local parameter candidates + neighborhood mutations with Walk-Forward scoring."""
+    cp = dict(f_cfg.params)
+    t_cur = int(cp.get("trend_ema", 45))
+    p_cur = int(cp.get("pullback_ema", 12))
+    r_cur = int(cp.get("rsi_entry", 55))
+    v_cur = float(cp.get("vol_mult", 0.7))
+    b_cur = float(cp.get("max_bias_pct", 1.6))
+    h_cur = int(cp.get("htf_filter", 1))
+    tp_cur = int(f_cfg.tp_cooldown_minutes)
+    presets = [
+        ("当前参数基准", dict(cp), f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes, tp_cur),
+        ("微调·更灵敏低吸", {"trend_ema": max(25, t_cur - 5), "pullback_ema": max(7, p_cur - 1), "rsi_period": 7, "rsi_entry": min(64, r_cur + 2), "vol_mult": max(0.45, round(v_cur - 0.05, 2)), "max_bias_pct": b_cur, "htf_filter": h_cur}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes, tp_cur),
+        ("微调·更稳健过滤", {"trend_ema": min(90, t_cur + 5), "pullback_ema": min(25, p_cur + 1), "rsi_period": 7, "rsi_entry": max(42, r_cur - 2), "vol_mult": min(1.5, round(v_cur + 0.05, 2)), "max_bias_pct": max(1.0, round(b_cur - 0.2, 2)), "htf_filter": 1}, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct, f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct, f_cfg.cooldown_minutes, max(15, tp_cur)),
+        ("微调·更宽追踪吃大波", dict(cp), min(2.4, round(f_cfg.stop_loss_pct + 0.2, 2)), min(1.5, round(f_cfg.breakeven_trigger_pct + 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), min(2.8, round(f_cfg.trailing_trigger_pct + 0.25, 2)), min(0.8, round(f_cfg.trailing_drop_pct + 0.05, 2)), f_cfg.cooldown_minutes, tp_cur),
+        ("微调·更早保本锁利", dict(cp), max(1.2, round(f_cfg.stop_loss_pct - 0.2, 2)), max(0.8, round(f_cfg.breakeven_trigger_pct - 0.15, 2)), max(0.3, f_cfg.breakeven_floor_pct), max(1.4, round(f_cfg.trailing_trigger_pct - 0.2, 2)), max(0.4, round(f_cfg.trailing_drop_pct - 0.05, 2)), f_cfg.cooldown_minutes, tp_cur),
+        ("旗舰均衡推荐", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 55, "vol_mult": 0.7, "max_bias_pct": 1.6, "htf_filter": 1}, 1.8, 1.2, 0.35, 2.0, 0.55, 25, 15),
+        ("敏捷顺势低吸", {"trend_ema": 40, "pullback_ema": 11, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.65, "max_bias_pct": 1.6, "htf_filter": 1}, 1.6, 1.05, 0.35, 1.8, 0.5, 20, 15),
+        ("快节奏抓波段", {"trend_ema": 35, "pullback_ema": 10, "rsi_period": 7, "rsi_entry": 58, "vol_mult": 0.6, "max_bias_pct": 1.8, "htf_filter": 1}, 1.6, 1.0, 0.3, 1.8, 0.5, 20, 15),
+        ("稳健趋势波段", {"trend_ema": 50, "pullback_ema": 13, "rsi_period": 7, "rsi_entry": 54, "vol_mult": 0.75, "max_bias_pct": 1.5, "htf_filter": 1}, 2.0, 1.3, 0.4, 2.2, 0.6, 30, 20),
+        ("精选缩量企稳", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 52, "vol_mult": 0.55, "max_bias_pct": 1.5, "htf_filter": 1}, 1.8, 1.1, 0.35, 1.9, 0.55, 25, 15),
+        ("宽松震荡低吸", {"trend_ema": 30, "pullback_ema": 9, "rsi_period": 7, "rsi_entry": 62, "vol_mult": 0.55, "max_bias_pct": 2.0, "htf_filter": 0}, 1.6, 1.0, 0.3, 1.7, 0.5, 15, 10),
+        ("严控回撤防守", {"trend_ema": 60, "pullback_ema": 15, "rsi_period": 7, "rsi_entry": 50, "vol_mult": 0.85, "max_bias_pct": 1.4, "htf_filter": 1}, 1.5, 1.0, 0.35, 1.8, 0.5, 35, 20),
+        ("宽止损防毛刺", {"trend_ema": 45, "pullback_ema": 12, "rsi_period": 7, "rsi_entry": 56, "vol_mult": 0.7, "max_bias_pct": 1.8, "htf_filter": 1}, 2.2, 1.4, 0.4, 2.4, 0.65, 30, 15),
+        ("短线高频试探", {"trend_ema": 25, "pullback_ema": 8, "rsi_period": 7, "rsi_entry": 60, "vol_mult": 0.6, "max_bias_pct": 2.0, "htf_filter": 1}, 1.5, 0.9, 0.3, 1.6, 0.45, 15, 10),
+    ]
+    board: list[dict[str, Any]] = []
+    for label, p, sl, be_t, be_f, tr_t, tr_d, cd, tp_cd in presets:
+        ev = _walk_forward_eval(candles, f_cfg, p, sl, be_t, be_f, tr_t, tr_d, cd, tp_cd, bar_mins)
+        m = ev["full"]["metrics"]
+        entry: dict[str, Any] = {
             "label": label,
-            "score": round(_score_backtest(m), 2),
+            "score": ev["score"],
             "total_pnl": m["total_pnl"],
             "max_drawdown_pct": m["max_drawdown_pct"],
             "win_rate_pct": m["win_rate_pct"],
@@ -237,14 +309,22 @@ def _build_candidate_leaderboard(candles, f_cfg: FlagshipConfig, bar_mins: int) 
                 "pullback_ema": p["pullback_ema"],
                 "rsi_entry": p["rsi_entry"],
                 "vol_mult": p["vol_mult"],
+                "max_bias_pct": p.get("max_bias_pct", 1.6),
+                "htf_filter": p.get("htf_filter", 1),
                 "stop_loss_pct": sl,
                 "breakeven_trigger_pct": be_t,
                 "breakeven_floor_pct": be_f,
                 "trailing_trigger_pct": tr_t,
                 "trailing_drop_pct": tr_d,
                 "cooldown_minutes": cd,
+                "tp_cooldown_minutes": tp_cd,
             },
-        })
+        }
+        if ev["walk_forward"] and ev["train_metrics"] and ev["val_metrics"]:
+            entry["train_pnl"] = ev["train_metrics"]["total_pnl"]
+            entry["val_pnl"] = ev["val_metrics"]["total_pnl"]
+            entry["val_dd_pct"] = ev["val_metrics"]["max_drawdown_pct"]
+        board.append(entry)
     board.sort(key=lambda x: x["score"], reverse=True)
     return board
 
@@ -394,31 +474,25 @@ class AiReviewer:
         f_cfg = flagship.load_config()
         f_snap = flagship.snapshot()
 
-        candles = closed_candles(site, f_cfg.instrument, bar=f_cfg.bar, limit=288)
+        candles = closed_candles(site, f_cfg.instrument, bar=f_cfg.bar, limit=720)
         if len(candles) < 80:
             raise ValueError("历史短线 K 线数据不足，暂无法复盘。")
 
         bar_mins = BARS.get(f_cfg.bar, BARS["5m"])["minutes"]
-        old_bt = run_backtest(
-            candles=candles,
-            strategy_id="flagship_short",
-            params=f_cfg.params,
-            bar=f_cfg.bar,
-            initial_capital=5000.0,
-            order_usdt=f_cfg.order_usdt,
-            stop_loss_pct=f_cfg.stop_loss_pct,
-            breakeven_trigger_pct=f_cfg.breakeven_trigger_pct,
-            breakeven_floor_pct=f_cfg.breakeven_floor_pct,
-            trailing_trigger_pct=f_cfg.trailing_trigger_pct,
-            trailing_drop_pct=f_cfg.trailing_drop_pct,
-            cooldown_bars=max(0, int(round(f_cfg.cooldown_minutes / bar_mins))),
+        old_eval = _walk_forward_eval(
+            candles, f_cfg, f_cfg.params, f_cfg.stop_loss_pct, f_cfg.breakeven_trigger_pct,
+            f_cfg.breakeven_floor_pct, f_cfg.trailing_trigger_pct, f_cfg.trailing_drop_pct,
+            f_cfg.cooldown_minutes, f_cfg.tp_cooldown_minutes, bar_mins,
         )
+        old_bt = old_eval["full"]
 
         closes = candles["收盘"].astype(float)
         highs = candles["最高"].astype(float)
         lows = candles["最低"].astype(float)
-        pct_24h = (closes.iloc[-1] / closes.iloc[0] - 1.0) * 100.0
+        pct_window = (closes.iloc[-1] / closes.iloc[0] - 1.0) * 100.0
         amp_pct = (highs.max() / lows.min() - 1.0) * 100.0
+        atr_pct_now = float((old_bt.get("summary") or {}).get("atr_pct") or 0.0)
+        htf_bullish_now = bool((old_bt.get("summary") or {}).get("htf_bullish", True))
         recent_bars = [
             {
                 "o": round(float(r["开盘"]), 1),
@@ -435,38 +509,48 @@ class AiReviewer:
         context = {
             "instrument": f_cfg.instrument,
             "bar": f_cfg.bar,
-            "market_24h": {
+            "candle_count": len(candles),
+            "walk_forward_split": "前60%训练段 + 后40%样本外验证段" if old_eval["walk_forward"] else "单段回测",
+            "market_window": {
                 "last_close": round(float(closes.iloc[-1]), 2),
-                "change_pct": round(float(pct_24h), 2),
+                "change_pct": round(float(pct_window), 2),
                 "high_low_amplitude_pct": round(float(amp_pct), 2),
+                "atr_14_pct": round(atr_pct_now, 2),
+                "htf_15m_bullish": htf_bullish_now,
                 "recent_36_bars": recent_bars,
             },
             "current_config": f_cfg.to_dict(),
             "current_backtest_metrics": old_bt["metrics"],
-            "local_10_candidate_backtest_leaderboard": leaderboard,
+            "current_train_metrics": old_eval["train_metrics"],
+            "current_val_metrics": old_eval["val_metrics"],
+            "local_14_candidate_walk_forward_leaderboard": leaderboard,
             "recent_live_bills": f_snap["bills"][:10],
             "allowed_bounds": {
                 "trend_ema": [25, 90],
                 "pullback_ema": [7, 25],
                 "rsi_entry": [35, 65],
                 "vol_mult": [0.4, 1.8],
+                "max_bias_pct": [0.8, 3.0],
+                "htf_filter": [0, 1],
                 "stop_loss_pct": [1.0, 2.5],
                 "breakeven_trigger_pct": [0.7, 1.6],
                 "breakeven_floor_pct": [0.25, 0.6],
                 "trailing_trigger_pct": [1.2, 3.0],
                 "trailing_drop_pct": [0.35, 0.9],
                 "cooldown_minutes": [15, 60],
+                "tp_cooldown_minutes": [5, 45],
             },
         }
 
         prompt = (
-            "你是专业短线量化策略优化教练，服务对象是完全不懂股票的新手。\n"
-            "本地已经帮你用过去 24 小时真实 K 线跑完了 14 组候选与微调参数的回测排行榜（local_10_candidate_backtest_leaderboard，按综合稳健得分降序排列）。\n"
+            "你是专业短线量化策略优化教练，服务对象是完全不懂股票的程序员新手。\n"
+            "本地已经用近 2.5 天真实 K 线拆成「前 60% 训练段 + 后 40% 样本外验证段」，跑完了 14 组候选与微调参数的防过拟合排行榜（local_14_candidate_walk_forward_leaderboard，按样本外稳健得分降序排列）。\n"
+            "同时提供了实时 ATR% 波动率（atr_14_pct）与 15 分钟大周期趋势状态（htf_15m_bullish），供你合理调整止损、止盈、防追高乖离与冷静期。\n"
             "用户要求：每次执行复盘（无论手动还是定时）都要给出本轮最优的实盘优化方案并自动生效。\n"
-            "请你结合最新行情走势与这份真实回测成绩单，挑选并微调出本轮最稳健、回撤低、且能适应最新波动的参数方案填到 suggested 中（不要空着 suggested）。\n"
+            "请你结合最新行情与这份样本外回测成绩单，挑选并微调出在训练段和验证段都稳健、回撤低的参数方案填到 suggested 中。\n"
             "严格只输出一个 JSON 对象，不要附加其他解释，格式如下：\n"
             "{\n"
-            '  "diagnosis": "用 2~3 句大白话总结当前行情特点与策略表现",\n'
+            '  "diagnosis": "用 2~3 句大白话总结近两天行情、实时波动率与策略表现",\n'
             '  "should_update": true,\n'
             '  "changes_summary": "一句话大白话说明本轮优化了什么、为什么这样调整",\n'
             '  "suggested": {\n'
@@ -474,15 +558,18 @@ class AiReviewer:
             '    "pullback_ema": 整数,\n'
             '    "rsi_entry": 整数,\n'
             '    "vol_mult": 小数,\n'
+            '    "max_bias_pct": 小数,\n'
+            '    "htf_filter": 0 或 1,\n'
             '    "stop_loss_pct": 小数,\n'
             '    "breakeven_trigger_pct": 小数,\n'
             '    "breakeven_floor_pct": 小数,\n'
             '    "trailing_trigger_pct": 小数,\n'
             '    "trailing_drop_pct": 小数,\n'
-            '    "cooldown_minutes": 整数\n'
+            '    "cooldown_minutes": 整数,\n'
+            '    "tp_cooldown_minutes": 整数\n'
             "  }\n"
             "}\n"
-            "所有建议数值必须严格落在 allowed_bounds 内，以稳健防回撤、避免过度交易和保本锁利为第一目标。\n"
+            "所有建议数值必须严格落在 allowed_bounds 内，以防过拟合、控回撤和保本锁利为第一目标。\n"
             "数据：\n" + json.dumps(context, ensure_ascii=False)
         )
 
@@ -520,52 +607,54 @@ class AiReviewer:
                 trailing_trigger_pct=float(sug.get("trailing_trigger_pct", f_cfg.trailing_trigger_pct)),
                 trailing_drop_pct=float(sug.get("trailing_drop_pct", f_cfg.trailing_drop_pct)),
                 cooldown_minutes=int(sug.get("cooldown_minutes", f_cfg.cooldown_minutes)),
+                tp_cooldown_minutes=int(sug.get("tp_cooldown_minutes", f_cfg.tp_cooldown_minutes)),
                 params={
                     "trend_ema": int(sug.get("trend_ema", f_cfg.params["trend_ema"])),
                     "pullback_ema": int(sug.get("pullback_ema", f_cfg.params["pullback_ema"])),
                     "rsi_period": 7,
                     "rsi_entry": int(sug.get("rsi_entry", f_cfg.params["rsi_entry"])),
                     "vol_mult": float(sug.get("vol_mult", f_cfg.params["vol_mult"])),
+                    "max_bias_pct": float(sug.get("max_bias_pct", f_cfg.params.get("max_bias_pct", 1.6))),
+                    "htf_filter": int(sug.get("htf_filter", f_cfg.params.get("htf_filter", 1))),
                 },
                 enabled=f_cfg.enabled,
             ).normalized()
 
-            new_bt = run_backtest(
-                candles=candles,
-                strategy_id="flagship_short",
-                params=candidate.params,
-                bar=candidate.bar,
-                initial_capital=5000.0,
-                order_usdt=candidate.order_usdt,
-                stop_loss_pct=candidate.stop_loss_pct,
-                breakeven_trigger_pct=candidate.breakeven_trigger_pct,
-                breakeven_floor_pct=candidate.breakeven_floor_pct,
-                trailing_trigger_pct=candidate.trailing_trigger_pct,
-                trailing_drop_pct=candidate.trailing_drop_pct,
-                cooldown_bars=max(0, int(round(candidate.cooldown_minutes / bar_mins))),
+            new_eval = _walk_forward_eval(
+                candles, f_cfg, candidate.params, candidate.stop_loss_pct, candidate.breakeven_trigger_pct,
+                candidate.breakeven_floor_pct, candidate.trailing_trigger_pct, candidate.trailing_drop_pct,
+                candidate.cooldown_minutes, candidate.tp_cooldown_minutes, bar_mins,
             )
+            new_bt = new_eval["full"]
 
-            old_score = _score_backtest(old_bt["metrics"])
-            new_score = _score_backtest(new_bt["metrics"])
-            old_txt = f"盈亏 ${old_bt['metrics']['total_pnl']:+.2f} / 回撤 {old_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {old_bt['metrics']['win_rate_pct']}%"
-            new_txt = f"盈亏 ${new_bt['metrics']['total_pnl']:+.2f} / 回撤 {new_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {new_bt['metrics']['win_rate_pct']}%"
+            def _fmt_eval(ev_obj: dict[str, Any]) -> str:
+                m_f = ev_obj["full"]["metrics"]
+                base = f"盈亏 ${m_f['total_pnl']:+.2f} / 回撤 {m_f['max_drawdown_pct']:.2f}% / 胜率 {m_f['win_rate_pct']}%"
+                if ev_obj["walk_forward"] and ev_obj["train_metrics"] and ev_obj["val_metrics"]:
+                    return f"{base}（训练 ${ev_obj['train_metrics']['total_pnl']:+.1f} · 验证 ${ev_obj['val_metrics']['total_pnl']:+.1f}）"
+                return base
+
+            old_score = old_eval["score"]
+            new_score = new_eval["score"]
+            old_txt = _fmt_eval(old_eval)
+            new_txt = _fmt_eval(new_eval)
 
             # Always auto-optimize whenever cfg.auto_apply is enabled (for BOTH manual & scheduled reviews).
-            # If AI's direct tweak underperforms while the local leaderboard has a strictly better candidate,
+            # If AI's direct tweak underperforms while the local walk-forward leaderboard has a strictly better candidate,
             # automatically promote the #1 leaderboard winner so every review genuinely improves or verifies live params.
             final_cfg = candidate
-            final_bt = new_bt
+            final_eval = new_eval
             applied = False
             if cfg.auto_apply:
                 best_board = leaderboard[0] if leaderboard else None
                 best_board_score = float(best_board["score"]) if best_board else old_score
                 if new_score >= old_score - 8.0 and (new_score >= best_board_score - 5.0 or best_board is None):
                     final_cfg = candidate
-                    final_bt = new_bt
+                    final_eval = new_eval
                     flagship.update_config(final_cfg)
                     applied = True
                     if not should_update and final_cfg.to_dict() == f_cfg.to_dict():
-                        changes_summary = f"已自动校验 14 组方案并同步生效：{changes_summary}"
+                        changes_summary = f"已自动完成双段回测校验并同步生效：{changes_summary}"
                 elif best_board is not None and best_board_score >= old_score and best_board["label"] != "当前参数基准":
                     bp = best_board["params"]
                     final_cfg = FlagshipConfig(
@@ -578,48 +667,40 @@ class AiReviewer:
                         trailing_trigger_pct=float(bp["trailing_trigger_pct"]),
                         trailing_drop_pct=float(bp["trailing_drop_pct"]),
                         cooldown_minutes=int(bp["cooldown_minutes"]),
+                        tp_cooldown_minutes=int(bp.get("tp_cooldown_minutes", f_cfg.tp_cooldown_minutes)),
                         params={
                             "trend_ema": int(bp["trend_ema"]),
                             "pullback_ema": int(bp["pullback_ema"]),
                             "rsi_period": 7,
                             "rsi_entry": int(bp["rsi_entry"]),
                             "vol_mult": float(bp["vol_mult"]),
+                            "max_bias_pct": float(bp.get("max_bias_pct", 1.6)),
+                            "htf_filter": int(bp.get("htf_filter", 1)),
                         },
                         enabled=f_cfg.enabled,
                     ).normalized()
-                    final_bt = run_backtest(
-                        candles=candles,
-                        strategy_id="flagship_short",
-                        params=final_cfg.params,
-                        bar=final_cfg.bar,
-                        initial_capital=5000.0,
-                        order_usdt=final_cfg.order_usdt,
-                        stop_loss_pct=final_cfg.stop_loss_pct,
-                        breakeven_trigger_pct=final_cfg.breakeven_trigger_pct,
-                        breakeven_floor_pct=final_cfg.breakeven_floor_pct,
-                        trailing_trigger_pct=final_cfg.trailing_trigger_pct,
-                        trailing_drop_pct=final_cfg.trailing_drop_pct,
-                        cooldown_bars=max(0, int(round(final_cfg.cooldown_minutes / bar_mins))),
+                    final_eval = _walk_forward_eval(
+                        candles, f_cfg, final_cfg.params, final_cfg.stop_loss_pct, final_cfg.breakeven_trigger_pct,
+                        final_cfg.breakeven_floor_pct, final_cfg.trailing_trigger_pct, final_cfg.trailing_drop_pct,
+                        final_cfg.cooldown_minutes, final_cfg.tp_cooldown_minutes, bar_mins,
                     )
                     flagship.update_config(final_cfg)
                     applied = True
-                    new_txt = f"盈亏 ${final_bt['metrics']['total_pnl']:+.2f} / 回撤 {final_bt['metrics']['max_drawdown_pct']:.2f}% / 胜率 {final_bt['metrics']['win_rate_pct']}%"
-                    changes_summary = f"已自动优选并应用本轮回测第 1 名「{best_board['label']}」方案生效（原 AI 微调回测略弱，已自动兜底择优）。"
+                    new_txt = _fmt_eval(final_eval)
+                    changes_summary = f"已自动优选并应用本轮样本外回测第 1 名「{best_board['label']}」方案生效（原 AI 微调略弱，已自动兜底择优）。"
                 else:
-                    # Current config is already #1 on the 14-candidate leaderboard and AI's tweak scored noticeably worse;
-                    # apply AI tweak only if within safe drawdown guard, otherwise confirm current #1 optimal config.
                     if new_score >= old_score - 15.0:
                         final_cfg = candidate
-                        final_bt = new_bt
+                        final_eval = new_eval
                         flagship.update_config(final_cfg)
                         applied = True
                     else:
                         final_cfg = f_cfg
-                        final_bt = old_bt
+                        final_eval = old_eval
                         flagship.update_config(final_cfg)
                         applied = True
                         new_txt = old_txt
-                        changes_summary = f"已自动完成 14 组回测择优：当前参数稳居第 1 名最优（AI 原建议回撤偏大已兜底保护），已自动刷新生效。"
+                        changes_summary = "已自动完成 14 组双段样本外回测择优：当前参数稳居第 1 名最优（AI 原建议回撤偏大已兜底保护），已自动刷新生效。"
 
             with ai_db(self.database) as db:
                 _ensure_settings(db)
@@ -688,6 +769,7 @@ class AiReviewer:
                 trailing_trigger_pct=float(raw.get("trailing_trigger_pct", cur.trailing_trigger_pct)),
                 trailing_drop_pct=float(raw.get("trailing_drop_pct", cur.trailing_drop_pct)),
                 cooldown_minutes=int(raw.get("cooldown_minutes", cur.cooldown_minutes)),
+                tp_cooldown_minutes=int(raw.get("tp_cooldown_minutes", cur.tp_cooldown_minutes)),
                 params=raw.get("params") or cur.params,
                 enabled=cur.enabled,
             ).normalized()

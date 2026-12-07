@@ -33,12 +33,15 @@ export interface FlagshipConfig {
   trailing_trigger_pct: number;
   trailing_drop_pct: number;
   cooldown_minutes: number;
+  tp_cooldown_minutes?: number;
   params: {
     trend_ema: number;
     pullback_ema: number;
     rsi_period: number;
     rsi_entry: number;
     vol_mult: number;
+    max_bias_pct?: number;
+    htf_filter?: number;
   };
   enabled: boolean;
 }
@@ -78,6 +81,10 @@ export interface FlagshipSnapshot {
   summary: {
     trend: string;
     trend_bullish?: boolean;
+    htf_bullish?: boolean;
+    htf_label?: string;
+    atr_pct?: number;
+    bias_pct?: number;
     action: string;
     headline: string;
     explanation: string;
@@ -86,6 +93,7 @@ export interface FlagshipSnapshot {
     glossary: { term: string; meaning: string }[];
   } | null;
   cooldown_remaining_min: number;
+  cooldown_kind?: "" | "sl" | "tp";
   holding: boolean;
   position_qty: number;
   cost_basis_usd: number;
@@ -285,6 +293,7 @@ export const api = {
     trailing_trigger_pct: number;
     trailing_drop_pct: number;
     cooldown_minutes: number;
+    tp_cooldown_minutes?: number;
   }) => request<BacktestReport>("/api/backtest/run", { method: "POST", body: JSON.stringify(payload) }),
   getAiStatus: () => request<AiReviewStatus>("/api/ai/status"),
   updateAiConfig: (payload: Omit<AiReviewStatus["config"], "provider_name">) =>

@@ -32,9 +32,10 @@ def run_backtest(
     trailing_trigger_pct: float = 1.5,
     trailing_drop_pct: float = 0.45,
     cooldown_bars: int = 6,
+    tp_cooldown_bars: int = 3,
     fee_rate: float = 0.001,
 ) -> dict[str, Any]:
-    """Simulate the exact flagship short-term logic (event-driven + 3-tier exit + cooldown)."""
+    """Simulate the exact flagship short-term logic (event-driven + 3-tier exit + SL/TP cooldown)."""
     if candles is None or len(candles) < 30:
         raise ValueError("历史 K 线数据不足，至少需要 30 根已收盘 K 线。")
 
@@ -46,8 +47,9 @@ def run_backtest(
     tr_trig = max(0.0, float(trailing_trigger_pct) / 100.0)
     tr_drop = max(0.0, float(trailing_drop_pct) / 100.0)
     cooldown_bars = max(0, int(cooldown_bars))
+    tp_cooldown_bars = max(0, int(tp_cooldown_bars))
 
-    evaluation = evaluate_strategy(candles, strategy_id, params)
+    evaluation = evaluate_strategy(candles, strategy_id, params, bar=bar)
     events = evaluation["events"]
     reasons = evaluation["event_reasons"]
 
@@ -87,6 +89,7 @@ def run_backtest(
             exit_price = None
             exit_reason = ""
             hit_stop_loss = False
+            hit_take_profit = False
 
             # Tier 1: Hard Stop-Loss
             if sl > 0 and lo <= entry_price * (1.0 - sl):
@@ -97,10 +100,12 @@ def run_backtest(
             elif tr_trig > 0 and tr_drop > 0 and peak_gain >= tr_trig and lo <= peak_price * (1.0 - tr_drop):
                 exit_price = max(price, peak_price * (1.0 - tr_drop))
                 exit_reason = f"移动追踪止盈（最高 +{peak_gain * 100:.2f}%，回撤 {trailing_drop_pct:.2f}% 锁利）"
+                hit_take_profit = True
             # Tier 3: Breakeven Shield (after peak gain >= breakeven_trigger_pct)
             elif be_trig > 0 and peak_gain >= be_trig and lo <= entry_price * (1.0 + be_floor):
                 exit_price = entry_price * (1.0 + be_floor)
                 exit_reason = f"保本锁利离场（曾涨 +{peak_gain * 100:.2f}%，守住 +{breakeven_floor_pct:.2f}%）"
+                hit_take_profit = True
             # Tier 4: Trend Break Sell
             elif events[i] == -1:
                 exit_price = price
@@ -137,6 +142,8 @@ def run_backtest(
                 exited_this_bar = True
                 if hit_stop_loss and cooldown_bars > 0:
                     cooldown_until_idx = i + cooldown_bars
+                elif hit_take_profit and tp_cooldown_bars > 0:
+                    cooldown_until_idx = i + tp_cooldown_bars
 
         # Event-driven fresh buy (respecting cooldown)
         if qty == 0 and not exited_this_bar and i > cooldown_until_idx and events[i] == 1 and cash >= 10.0:

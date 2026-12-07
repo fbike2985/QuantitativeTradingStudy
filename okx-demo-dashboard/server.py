@@ -93,6 +93,7 @@ class FlagshipConfigPayload(BaseModel):
     trailing_trigger_pct: float = Field(default=1.5, ge=0.5, le=20.0)
     trailing_drop_pct: float = Field(default=0.45, ge=0.15, le=5.0)
     cooldown_minutes: int = Field(default=30, ge=0, le=240)
+    tp_cooldown_minutes: int = Field(default=15, ge=0, le=120)
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -117,16 +118,17 @@ class AiProbePayload(BaseModel):
 class BacktestPayload(BaseModel):
     instrument: str = "BTC-USDT"
     bar: str = "5m"
-    limit: int = Field(default=288, ge=60, le=300)
+    limit: int = Field(default=288, ge=60, le=864)
     params: dict[str, Any] = Field(default_factory=dict)
     initial_capital: float = Field(default=5000.0, ge=100.0)
     order_usdt: float = Field(default=1000.0, ge=10.0)
-    stop_loss_pct: float = Field(default=1.2, ge=0.0, le=15.0)
-    breakeven_trigger_pct: float = Field(default=0.8, ge=0.0, le=10.0)
-    breakeven_floor_pct: float = Field(default=0.2, ge=0.0, le=5.0)
-    trailing_trigger_pct: float = Field(default=1.5, ge=0.0, le=20.0)
-    trailing_drop_pct: float = Field(default=0.45, ge=0.1, le=5.0)
-    cooldown_minutes: int = Field(default=30, ge=0, le=240)
+    stop_loss_pct: float = Field(default=1.6, ge=0.0, le=15.0)
+    breakeven_trigger_pct: float = Field(default=1.05, ge=0.0, le=10.0)
+    breakeven_floor_pct: float = Field(default=0.35, ge=0.0, le=5.0)
+    trailing_trigger_pct: float = Field(default=1.8, ge=0.0, le=20.0)
+    trailing_drop_pct: float = Field(default=0.5, ge=0.1, le=5.0)
+    cooldown_minutes: int = Field(default=20, ge=0, le=240)
+    tp_cooldown_minutes: int = Field(default=15, ge=0, le=120)
 
 
 # ---------------- Meta & Credentials ----------------
@@ -289,6 +291,7 @@ def api_flagship_config(payload: FlagshipConfigPayload):
         trailing_trigger_pct=payload.trailing_trigger_pct,
         trailing_drop_pct=payload.trailing_drop_pct,
         cooldown_minutes=payload.cooldown_minutes,
+        tp_cooldown_minutes=payload.tp_cooldown_minutes,
         params=payload.params,
     )
     try:
@@ -350,7 +353,7 @@ def api_market_chart(
     if candles.empty:
         raise HTTPException(status_code=404, detail="暂无行情数据。")
 
-    ev = evaluate_strategy(candles, "flagship_short", parsed_params)
+    ev = evaluate_strategy(candles, "flagship_short", parsed_params, bar=use_bar)
     times = [_fmt_bj(t) for t in candles.index]
     ohlc = [
         [round(float(r["开盘"]), 2), round(float(r["收盘"]), 2), round(float(r["最低"]), 2), round(float(r["最高"]), 2)]
@@ -388,6 +391,7 @@ def api_backtest_run(payload: BacktestPayload):
         raise HTTPException(status_code=400, detail="仅支持短线周期。")
     bar_mins = BARS[payload.bar]["minutes"]
     cooldown_bars = max(0, int(round(payload.cooldown_minutes / bar_mins)))
+    tp_cooldown_bars = max(0, int(round(payload.tp_cooldown_minutes / bar_mins)))
     try:
         candles = closed_candles(site, payload.instrument, bar=payload.bar, limit=payload.limit)
         report = run_backtest(
@@ -403,6 +407,7 @@ def api_backtest_run(payload: BacktestPayload):
             trailing_trigger_pct=payload.trailing_trigger_pct,
             trailing_drop_pct=payload.trailing_drop_pct,
             cooldown_bars=cooldown_bars,
+            tp_cooldown_bars=tp_cooldown_bars,
         )
     except API_ERRORS as exc:
         raise HTTPException(status_code=400, detail=problem(exc)) from exc
