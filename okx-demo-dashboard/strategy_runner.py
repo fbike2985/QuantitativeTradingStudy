@@ -391,6 +391,20 @@ class FlagshipEngine:
         )
         return self.snapshot()
 
+    def reset_ledger(self) -> dict[str, Any]:
+        """Archive historical strategy orders so cards and bills track only the latest strategy version."""
+        cfg = self.load_config()
+        with journal(self.database) as db:
+            ledger = compute_ledger(db, cfg.instrument)
+            if ledger["qty"] > 0:
+                raise OrderProblem("当前策略仍有持仓，请先平仓后再重置账本统计。")
+            archive_tag = f"{FLAGSHIP_ACCOUNT}_archive_{utc_now().strftime('%Y%m%dT%H%M%S')}"
+            db.execute("UPDATE orders SET account=? WHERE account=?", (archive_tag, FLAGSHIP_ACCOUNT))
+            db.execute("UPDATE flagship_state SET peak_price=0, cooldown_until='', last_buy_candle='' WHERE id=1")
+        with self.lock:
+            self.runtime["status_text"] = "已归档历史版本账单，现从 0 开始纯粹记录最新策略实盘战绩。"
+        return self.snapshot()
+
     def _start_thread(self) -> None:
         with self.lock:
             if self.thread is not None and self.thread.is_alive():

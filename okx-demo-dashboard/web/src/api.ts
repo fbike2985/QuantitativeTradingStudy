@@ -272,6 +272,7 @@ export const api = {
   startFlagship: () => request<FlagshipSnapshot>("/api/flagship/start", { method: "POST" }),
   stopFlagship: () => request<FlagshipSnapshot>("/api/flagship/stop", { method: "POST" }),
   closeNowFlagship: () => request<FlagshipSnapshot>("/api/flagship/close-now", { method: "POST" }),
+  resetFlagshipLedger: () => request<FlagshipSnapshot>("/api/flagship/reset-ledger", { method: "POST" }),
   updateFlagshipConfig: (payload: Omit<FlagshipConfig, "bar_label" | "enabled">) =>
     request<FlagshipSnapshot>("/api/flagship/config", { method: "POST", body: JSON.stringify(payload) }),
   getMarketChart: (instrument?: string, bar?: string) => {

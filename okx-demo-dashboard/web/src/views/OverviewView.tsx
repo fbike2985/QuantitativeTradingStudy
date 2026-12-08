@@ -549,11 +549,21 @@ export function OverviewView({
 
       {/* 5. Plain-Chinese Trade Bill */}
       <div className="card p-5">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
-            <h3 className="font-semibold text-base">大白话买卖账单（本旗舰策略独立记录）</h3>
+            <h3 className="font-semibold text-base">大白话买卖账单（仅统计当前最新策略实盘）</h3>
             <p className="text-xs text-[var(--text-muted)]">每一笔买了多少、卖了多少、赚亏几块人民币清清楚楚</p>
           </div>
+          {!f?.holding && (f?.bills?.length || 0) > 0 && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => runAction(() => api.resetFlagshipLedger(), "已归档旧策略账单，从 0 重新统计最新策略实盘战绩。")}
+              className="px-3 py-1.5 rounded-lg border border-[var(--border-card)] hover:bg-[var(--bg-subtle)] text-xs text-[var(--text-secondary)] cursor-pointer disabled:opacity-50"
+            >
+              归档旧账 · 重新计账
+            </button>
+          )}
         </div>
 
         <div className="overflow-x-auto">

@@ -323,6 +323,14 @@ def api_flagship_close_now():
         raise HTTPException(status_code=400, detail=problem(exc)) from exc
 
 
+@app.post("/api/flagship/reset-ledger")
+def api_flagship_reset_ledger():
+    try:
+        return flagship.reset_ledger()
+    except API_ERRORS as exc:
+        raise HTTPException(status_code=400, detail=problem(exc)) from exc
+
+
 # ---------------- Market Chart & Backtest ----------------
 
 @app.get("/api/market/chart")
