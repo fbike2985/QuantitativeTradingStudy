@@ -176,13 +176,15 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     return json.loads(candidate)
 
 
-def _score_backtest(metrics: dict[str, Any]) -> float:
+def _score_backtest(metrics: dict[str, Any], penalize_idle: bool = True) -> float:
     pnl = float(metrics.get("total_pnl", 0.0))
     dd = abs(float(metrics.get("max_drawdown_pct", 0.0)))
-    sharpe = float(metrics.get("sharpe_ratio", 0.0))
+    sharpe = max(-15.0, min(15.0, float(metrics.get("sharpe_ratio", 0.0))))
     trades = int(metrics.get("trade_count", 0))
-    activity_penalty = -15.0 if trades == 0 else (-4.0 if trades == 1 else 0.0)
-    return pnl * 1.0 - dd * 12.0 + sharpe * 5.0 + activity_penalty
+    activity_penalty = 0.0
+    if penalize_idle:
+        activity_penalty = -15.0 if trades == 0 else (-4.0 if trades == 1 else 0.0)
+    return pnl * 1.0 - dd * 12.0 + sharpe * 1.0 + activity_penalty
 
 
 def _walk_forward_eval(
@@ -248,9 +250,12 @@ def _walk_forward_eval(
             cooldown_bars=cd_bars,
             tp_cooldown_bars=tp_cd_bars,
         )
-        s_tr = _score_backtest(bt_train["metrics"])
-        s_va = _score_backtest(bt_val["metrics"])
-        wf_score = 0.4 * s_tr + 0.6 * s_va - 0.25 * abs(s_tr - s_va)
+        # Only penalize 0-trade inactivity on the full 2.5-day window; staying flat inside a bear/chop
+        # sub-window is healthy risk management and should not be penalized.
+        s_full = _score_backtest(bt_full["metrics"], penalize_idle=True)
+        s_tr = _score_backtest(bt_train["metrics"], penalize_idle=False)
+        s_va = _score_backtest(bt_val["metrics"], penalize_idle=False)
+        wf_score = 0.35 * s_full + 0.25 * s_tr + 0.40 * s_va - 0.15 * abs(s_tr - s_va)
         return {
             "score": round(wf_score, 2),
             "walk_forward": True,
