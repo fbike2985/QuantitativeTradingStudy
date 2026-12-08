@@ -211,14 +211,16 @@ def evaluate_strategy(
         # 4) Volume floor (default 0.7 filters dead bars without killing healthy low-volume pullbacks)
         vol_ok = pd.isna(v_avg) or v_avg <= 0 or (v_now >= v_avg * vol_mult)
 
-        # 4b) Golden-cross launch entry: short EMA just crossed above trend EMA on a rising trend & green bar
+        # 4b) Golden-cross launch entry: short EMA just crossed above trend EMA on a rising trend & green bar.
+        # Fast RSI(7) naturally reaches 78-82 on a strong reversal launch bar while bias_pct <= max_bias_pct
+        # and 15m HTF gate already guard against chasing overextended tops.
         golden_launch = (
             p_now > t_now
             and pd.notna(p_prev) and pd.notna(t_prev) and p_prev <= t_prev
             and c_now > p_now
             and c_now > o_now
             and (pd.isna(t_slope_ref) or slope_pct >= 0.05)
-            and r_now <= 74.0
+            and r_now <= 84.0
             and (pd.isna(v_avg) or v_avg <= 0 or v_now >= v_avg * max(0.8, vol_mult))
         )
 
