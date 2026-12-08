@@ -54,12 +54,12 @@ class FlagshipConfig:
     instrument: str = "BTC-USDT"
     bar: str = "5m"
     order_usdt: float = 1000.0
-    stop_loss_pct: float = 1.8
+    stop_loss_pct: float = 2.0
     breakeven_trigger_pct: float = 1.2
-    breakeven_floor_pct: float = 0.35
-    trailing_trigger_pct: float = 2.0
-    trailing_drop_pct: float = 0.55
-    cooldown_minutes: int = 25
+    breakeven_floor_pct: float = 0.4
+    trailing_trigger_pct: float = 2.2
+    trailing_drop_pct: float = 0.6
+    cooldown_minutes: int = 30
     tp_cooldown_minutes: int = 15
     params: dict[str, Any] = field(default_factory=lambda: {
         "trend_ema": 45,
@@ -482,6 +482,9 @@ class FlagshipEngine:
             if should_sell:
                 exit_key = f"{candle_key}:exit:{utc_now().strftime('%H%M%S')}"
                 is_tp = (not is_sl) and ("追踪止盈" in sell_reason or "保本" in sell_reason)
+                # ANY losing exit (including Tier-4 trend-break exit at a loss) triggers full loss cooldown
+                # to prevent chop-market whipsaw re-entries (e.g. selling at loss and rebuying 5 mins later).
+                is_loss_exit = is_sl or (not is_tp and live_price <= entry_price * 1.002)
                 self._submit_order(
                     site=site,
                     credentials=creds,
@@ -490,7 +493,7 @@ class FlagshipEngine:
                     candle_key=exit_key,
                     owned=owned,
                     reason=sell_reason,
-                    is_stop_loss=is_sl,
+                    is_stop_loss=is_loss_exit,
                     is_take_profit=is_tp,
                 )
                 return

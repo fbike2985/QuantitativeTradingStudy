@@ -190,9 +190,13 @@ def evaluate_strategy(
         if pd.isna(t_now) or pd.isna(p_now) or pd.isna(r_now):
             continue
 
-        # 1) Confirmed uptrend: price > trend EMA, short EMA aligned, trend EMA rising over 5 bars
-        slope_ok = pd.isna(t_slope_ref) or (t_now > t_slope_ref)
-        uptrend = (c_now > t_now) and (p_now >= t_now * 0.999) and slope_ok
+        # 1) Confirmed real uptrend (Anti-Chop Gate):
+        #    Require meaningful EMA separation (>= +0.18%) and real 5-bar slope (>= +0.08%)
+        #    so flat sideways ranges (e.g. $47,500-$47,700 dead chop) are filtered out.
+        spread_pct = ((p_now - t_now) / t_now * 100.0) if t_now > 0 else 0.0
+        slope_pct = ((t_now - t_slope_ref) / t_slope_ref * 100.0) if (pd.notna(t_slope_ref) and t_slope_ref > 0) else 0.0
+        slope_ok = pd.isna(t_slope_ref) or (slope_pct >= 0.08)
+        uptrend = (c_now > t_now) and (spread_pct >= 0.18) and slope_ok
 
         # 2) Pullback & green stabilization bounce near short EMA
         dipped = (l_now <= p_now * 1.002) or (c_prev <= p_now * 1.001)
@@ -208,14 +212,13 @@ def evaluate_strategy(
         vol_ok = pd.isna(v_avg) or v_avg <= 0 or (v_now >= v_avg * vol_mult)
 
         # 4b) Golden-cross launch entry: short EMA just crossed above trend EMA on a rising trend & green bar
-        # Captures V-shaped bear->bull trend reversals that surge without an immediate pullback
         golden_launch = (
             p_now > t_now
             and pd.notna(p_prev) and pd.notna(t_prev) and p_prev <= t_prev
             and c_now > p_now
             and c_now > o_now
-            and t_now > t_prev
-            and r_now <= 76.0
+            and (pd.isna(t_slope_ref) or slope_pct >= 0.05)
+            and r_now <= 74.0
             and (pd.isna(v_avg) or v_avg <= 0 or v_now >= v_avg * max(0.8, vol_mult))
         )
 
@@ -290,7 +293,11 @@ def evaluate_strategy(
         atr_last = float(atr_pct_s.iloc[-1]) if len(atr_pct_s) else 0.0
         htf_bullish = bool(htf_gate_s.iloc[-1]) if len(htf_gate_s) else True
         dist_pct = (c_last - t_last) / t_last * 100.0
+        spread_last = ((p_last - t_last) / t_last * 100.0) if t_last > 0 else 0.0
+        t_ref_last = float(trend_ema.iloc[-6]) if len(trend_ema) >= 6 and pd.notna(trend_ema.iloc[-6]) else t_last
+        slope_last = ((t_last - t_ref_last) / t_ref_last * 100.0) if t_ref_last > 0 else 0.0
         bullish = c_last > t_last
+        choppy = bullish and (spread_last < 0.18 or slope_last < 0.08)
         overextended = dist_pct > max_bias_pct
         fresh_buy = events[-1] == 1
         fresh_sell = events[-1] == -1
@@ -324,6 +331,13 @@ def evaluate_strategy(
             explanation = (
                 f"当前价格（${c_last:,.2f}）已大幅高于生命线（${t_last:,.2f}），防追高门控已自动拦截买单，等价格回落靠近均价线（${p_last:,.2f}）再找机会。"
             )
+        elif choppy:
+            trend_label = "横盘震荡"
+            headline = "均线粘合走平，处于无趋势震荡区，空仓防左右打脸"
+            explanation = (
+                f"短均线仅高于生命线 {spread_last:+.2f}%（需 >= +0.18%）、生命线斜率 {slope_last:+.2f}%（需 >= +0.08%），"
+                "防震荡门控已自动屏蔽横盘假信号，等真正走出趋势再出手。"
+            )
         else:
             trend_label = "偏强上涨"
             headline = "大方向偏涨，正在耐心等待回调低吸好机会"
@@ -334,12 +348,12 @@ def evaluate_strategy(
 
         summary = {
             "trend": trend_label,
-            "trend_bullish": bullish and (not htf_filter or htf_bullish),
+            "trend_bullish": bullish and (not choppy) and (not htf_filter or htf_bullish),
             "htf_bullish": htf_bullish,
             "htf_label": htf_label,
             "atr_pct": round(atr_last, 2),
             "bias_pct": round(dist_pct, 2),
-            "action": "触发买点" if fresh_buy else ("趋势离场" if fresh_sell else ("允许做多" if (bullish and not overextended and (not htf_filter or htf_bullish)) else "空仓避险")),
+            "action": "触发买点" if fresh_buy else ("趋势离场" if fresh_sell else ("允许做多" if (bullish and not choppy and not overextended and (not htf_filter or htf_bullish)) else "空仓避险")),
             "headline": headline,
             "explanation": explanation,
             "last_signal": signals[-1] if signals else None,

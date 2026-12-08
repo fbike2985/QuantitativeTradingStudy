@@ -140,7 +140,7 @@ def run_backtest(
                 entry_cost = 0.0
                 peak_price = 0.0
                 exited_this_bar = True
-                if hit_stop_loss and cooldown_bars > 0:
+                if (hit_stop_loss or pnl <= 0) and cooldown_bars > 0:
                     cooldown_until_idx = i + cooldown_bars
                 elif hit_take_profit and tp_cooldown_bars > 0:
                     cooldown_until_idx = i + tp_cooldown_bars

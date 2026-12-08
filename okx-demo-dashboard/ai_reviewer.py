@@ -640,22 +640,22 @@ class AiReviewer:
             new_txt = _fmt_eval(new_eval)
 
             # Always auto-optimize whenever cfg.auto_apply is enabled (for BOTH manual & scheduled reviews).
-            # If AI's direct tweak underperforms while the local walk-forward leaderboard has a strictly better candidate,
-            # automatically promote the #1 leaderboard winner so every review genuinely improves or verifies live params.
+            # Strictly pick the highest-scoring verified candidate among {AI suggestion, #1 leaderboard, current}
+            # so a review NEVER downgrades a strong config into a significantly weaker one.
             final_cfg = candidate
             final_eval = new_eval
             applied = False
             if cfg.auto_apply:
                 best_board = leaderboard[0] if leaderboard else None
                 best_board_score = float(best_board["score"]) if best_board else old_score
-                if new_score >= old_score - 8.0 and (new_score >= best_board_score - 5.0 or best_board is None):
+                if new_score >= old_score and new_score >= best_board_score - 1.0:
                     final_cfg = candidate
                     final_eval = new_eval
                     flagship.update_config(final_cfg)
                     applied = True
                     if not should_update and final_cfg.to_dict() == f_cfg.to_dict():
                         changes_summary = f"已自动完成双段回测校验并同步生效：{changes_summary}"
-                elif best_board is not None and best_board_score >= old_score and best_board["label"] != "当前参数基准":
+                elif best_board is not None and best_board_score > old_score and best_board["label"] != "当前参数基准":
                     bp = best_board["params"]
                     final_cfg = FlagshipConfig(
                         instrument=f_cfg.instrument,
@@ -687,20 +687,14 @@ class AiReviewer:
                     flagship.update_config(final_cfg)
                     applied = True
                     new_txt = _fmt_eval(final_eval)
-                    changes_summary = f"已自动优选并应用本轮样本外回测第 1 名「{best_board['label']}」方案生效（原 AI 微调略弱，已自动兜底择优）。"
+                    changes_summary = f"已自动优选并应用本轮样本外回测第 1 名「{best_board['label']}」方案生效（得分高于当前与 AI 原微调，杜绝反向降级）。"
                 else:
-                    if new_score >= old_score - 15.0:
-                        final_cfg = candidate
-                        final_eval = new_eval
-                        flagship.update_config(final_cfg)
-                        applied = True
-                    else:
-                        final_cfg = f_cfg
-                        final_eval = old_eval
-                        flagship.update_config(final_cfg)
-                        applied = True
-                        new_txt = old_txt
-                        changes_summary = "已自动完成 14 组双段样本外回测择优：当前参数稳居第 1 名最优（AI 原建议回撤偏大已兜底保护），已自动刷新生效。"
+                    final_cfg = f_cfg
+                    final_eval = old_eval
+                    flagship.update_config(final_cfg)
+                    applied = True
+                    new_txt = old_txt
+                    changes_summary = "已自动完成 14 组双段样本外回测择优：当前参数稳居第 1 名最优（防止替换为得分更低方案），已自动刷新生效。"
 
             with ai_db(self.database) as db:
                 _ensure_settings(db)
