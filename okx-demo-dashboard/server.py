@@ -400,6 +400,7 @@ def api_backtest_run(payload: BacktestPayload):
     bar_mins = BARS[payload.bar]["minutes"]
     cooldown_bars = max(0, int(round(payload.cooldown_minutes / bar_mins)))
     tp_cooldown_bars = max(0, int(round(payload.tp_cooldown_minutes / bar_mins)))
+    time_stop_bars = max(4, int(round(60 / bar_mins)))
     try:
         candles = closed_candles(site, payload.instrument, bar=payload.bar, limit=payload.limit)
         report = run_backtest(
@@ -416,6 +417,7 @@ def api_backtest_run(payload: BacktestPayload):
             trailing_drop_pct=payload.trailing_drop_pct,
             cooldown_bars=cooldown_bars,
             tp_cooldown_bars=tp_cooldown_bars,
+            time_stop_bars=time_stop_bars,
         )
     except API_ERRORS as exc:
         raise HTTPException(status_code=400, detail=problem(exc)) from exc

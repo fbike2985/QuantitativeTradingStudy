@@ -33,9 +33,10 @@ def run_backtest(
     trailing_drop_pct: float = 0.45,
     cooldown_bars: int = 6,
     tp_cooldown_bars: int = 3,
+    time_stop_bars: int = 12,
     fee_rate: float = 0.001,
 ) -> dict[str, Any]:
-    """Simulate the exact flagship short-term logic (event-driven + 3-tier exit + SL/TP cooldown)."""
+    """Simulate the exact flagship short-term logic (event-driven + 3-tier exit + stall time-stop + SL/TP cooldown)."""
     if candles is None or len(candles) < 30:
         raise ValueError("历史 K 线数据不足，至少需要 30 根已收盘 K 线。")
 
@@ -48,6 +49,7 @@ def run_backtest(
     tr_drop = max(0.0, float(trailing_drop_pct) / 100.0)
     cooldown_bars = max(0, int(cooldown_bars))
     tp_cooldown_bars = max(0, int(tp_cooldown_bars))
+    time_stop_bars = max(0, int(time_stop_bars))
 
     evaluation = evaluate_strategy(candles, strategy_id, params, bar=bar)
     events = evaluation["events"]
@@ -64,6 +66,7 @@ def run_backtest(
     entry_time = ""
     entry_cost = 0.0
     peak_price = 0.0
+    entry_idx = -1
     cooldown_until_idx = -1
 
     first_close = closes[0]
@@ -106,7 +109,12 @@ def run_backtest(
                 exit_price = entry_price * (1.0 + be_floor)
                 exit_reason = f"保本锁利离场（曾涨 +{peak_gain * 100:.2f}%，守住 +{breakeven_floor_pct:.2f}%）"
                 hit_take_profit = True
-            # Tier 4: Trend Break Sell
+            # Tier 4: Stall Time-Stop (60m+ held, peak < +0.5%, still losing -> cut dead chop early)
+            elif time_stop_bars > 0 and entry_idx >= 0 and (i - entry_idx) >= time_stop_bars and peak_gain < 0.005 and price < entry_price:
+                exit_price = price
+                exit_reason = f"滞涨时间止损（持仓 {i - entry_idx} 根未启动，提前小亏撤退）"
+                hit_stop_loss = True
+            # Tier 5: Trend Break Sell
             elif events[i] == -1:
                 exit_price = price
                 exit_reason = reasons[i] or "跌破生命线趋势离场"
@@ -139,6 +147,7 @@ def run_backtest(
                 entry_price = 0.0
                 entry_cost = 0.0
                 peak_price = 0.0
+                entry_idx = -1
                 exited_this_bar = True
                 if (hit_stop_loss or pnl <= 0) and cooldown_bars > 0:
                     cooldown_until_idx = i + cooldown_bars
@@ -157,6 +166,7 @@ def run_backtest(
                 peak_price = price
                 entry_time = ts_label
                 entry_cost = budget
+                entry_idx = i
                 markers.append({
                     "index": i,
                     "time": ts_label,

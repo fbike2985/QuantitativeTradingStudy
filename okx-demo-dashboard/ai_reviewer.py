@@ -203,6 +203,7 @@ def _walk_forward_eval(
     """Walk-Forward Train (60%) + Validation (40%) scoring to prevent 24h overfitting."""
     cd_bars = max(0, int(round(cd_min / bar_mins)))
     tp_cd_bars = max(0, int(round(tp_cd_min / bar_mins)))
+    ts_bars = max(4, int(round(60 / bar_mins)))
     bt_full = run_backtest(
         candles=candles,
         strategy_id="flagship_short",
@@ -217,9 +218,13 @@ def _walk_forward_eval(
         trailing_drop_pct=tr_d,
         cooldown_bars=cd_bars,
         tp_cooldown_bars=tp_cd_bars,
+        time_stop_bars=ts_bars,
     )
     if len(candles) >= 360:
-        split = int(len(candles) * 0.6)
+        # Recency-First Split: latest 24h (min 288 bars or 40%) gets 60% weight so live regime shifts
+        # (e.g. high-vol trend -> low-vol chop) immediately drive parameter adaptation instead of 3-day-old history.
+        val_len = min(288, int(len(candles) * 0.4))
+        split = len(candles) - val_len
         bt_train = run_backtest(
             candles=candles.iloc[:split],
             strategy_id="flagship_short",
@@ -234,6 +239,7 @@ def _walk_forward_eval(
             trailing_drop_pct=tr_d,
             cooldown_bars=cd_bars,
             tp_cooldown_bars=tp_cd_bars,
+            time_stop_bars=ts_bars,
         )
         bt_val = run_backtest(
             candles=candles.iloc[split:],
@@ -249,13 +255,12 @@ def _walk_forward_eval(
             trailing_drop_pct=tr_d,
             cooldown_bars=cd_bars,
             tp_cooldown_bars=tp_cd_bars,
+            time_stop_bars=ts_bars,
         )
-        # Only penalize 0-trade inactivity on the full 2.5-day window; staying flat inside a bear/chop
-        # sub-window is healthy risk management and should not be penalized.
         s_full = _score_backtest(bt_full["metrics"], penalize_idle=True)
         s_tr = _score_backtest(bt_train["metrics"], penalize_idle=False)
         s_va = _score_backtest(bt_val["metrics"], penalize_idle=False)
-        wf_score = 0.35 * s_full + 0.25 * s_tr + 0.40 * s_va - 0.15 * abs(s_tr - s_va)
+        wf_score = 0.20 * s_full + 0.20 * s_tr + 0.60 * s_va - 0.12 * abs(s_tr - s_va)
         return {
             "score": round(wf_score, 2),
             "walk_forward": True,
@@ -511,11 +516,27 @@ class AiReviewer:
 
         leaderboard = _build_candidate_leaderboard(candles, f_cfg, bar_mins)
 
+        # Compute explicit live-execution pathology & volatility regime shift for live-first AI review
+        live_closed = [b for b in (f_snap.get("bills") or []) if b.get("side") == "sell" and b.get("pnl_usd") is not None]
+        live_wins = [float(b["pnl_usd"]) for b in live_closed if float(b["pnl_usd"]) > 0]
+        live_losses = [float(b["pnl_usd"]) for b in live_closed if float(b["pnl_usd"]) <= 0]
+        recent_range_24h = (highs.tail(288).max() / lows.tail(288).min() - 1.0) * 100.0 if len(candles) >= 288 else amp_pct
+        live_feedback = {
+            "live_closed_trades": len(live_closed),
+            "live_win_rate_pct": f_snap.get("win_rate_pct"),
+            "live_realized_pnl_usd": f_snap.get("realized_pnl_usd", 0.0),
+            "live_avg_win_usd": round(sum(live_wins) / len(live_wins), 2) if live_wins else 0.0,
+            "live_avg_loss_usd": round(sum(live_losses) / len(live_losses), 2) if live_losses else 0.0,
+            "recent_24h_amplitude_pct": round(float(recent_range_24h), 2),
+            "volatility_regime": "低波动窄幅震荡（优先防磨损与快切滞涨）" if atr_pct_now < 0.38 else "中高波动趋势市（保留宽追踪吃主升浪）",
+        }
+
         context = {
             "instrument": f_cfg.instrument,
             "bar": f_cfg.bar,
             "candle_count": len(candles),
-            "walk_forward_split": "前60%训练段 + 后40%样本外验证段" if old_eval["walk_forward"] else "单段回测",
+            "walk_forward_split": "近24小时样本外验证段(占60%最高权重) + 前期训练段" if old_eval["walk_forward"] else "单段回测",
+            "live_execution_feedback": live_feedback,
             "market_window": {
                 "last_close": round(float(closes.iloc[-1]), 2),
                 "change_pct": round(float(pct_window), 2),

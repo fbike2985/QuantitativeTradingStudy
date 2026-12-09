@@ -193,6 +193,7 @@ def compute_ledger(db, instrument: str) -> dict[str, Any]:
     sell_count = 0
     closed_trades = 0
     win_trades = 0
+    entry_time_utc: str = ""
     bills: list[dict[str, Any]] = []
 
     for row in rows:
@@ -206,6 +207,8 @@ def compute_ledger(db, instrument: str) -> dict[str, Any]:
 
         if filled > 0:
             if row["side"] == "buy":
+                if qty <= 0:
+                    entry_time_utc = row["created"] or ""
                 buy_count += 1
                 bought = max(delta_base, Decimal("0"))
                 spent = max(-delta_usdt, Decimal("0"))
@@ -232,6 +235,7 @@ def compute_ledger(db, instrument: str) -> dict[str, Any]:
                 if qty <= Decimal("0.00000001") or cost_basis < Decimal("1.0"):
                     qty = Decimal("0")
                     cost_basis = Decimal("0")
+                    entry_time_utc = ""
 
         bills.append({
             "time_bj": fmt_iso_bj(row["created"]),
@@ -259,6 +263,7 @@ def compute_ledger(db, instrument: str) -> dict[str, Any]:
         "sell_count": sell_count,
         "closed_trades": closed_trades,
         "win_rate_pct": win_rate,
+        "entry_time_utc": entry_time_utc,
         "bills": list(reversed(bills))[:40],
     }
 
@@ -270,8 +275,10 @@ def evaluate_exit_decision(
     peak_price: float,
     trend_break: bool,
     trend_reason: str = "",
+    hold_minutes: float = 0.0,
+    time_stop_minutes: int = 60,
 ) -> tuple[bool, bool, str]:
-    """Pure function for 3-tier exit check: returns (should_sell, is_stop_loss, reason)."""
+    """Pure function for exit check (SL / Trailing TP / Breakeven / Stall Time-Stop / Trend Break)."""
     if entry_price <= 0 or live_price <= 0:
         return False, False, ""
     effective_peak = max(peak_price, live_price, entry_price)
@@ -288,7 +295,10 @@ def evaluate_exit_decision(
     # Tier 3: Breakeven Shield
     if cfg.breakeven_trigger_pct > 0 and peak_gain_pct >= cfg.breakeven_trigger_pct and gain_pct <= cfg.breakeven_floor_pct:
         return True, False, f"触发保本锁利（曾赚 +{peak_gain_pct:.2f}%，守住 +{cfg.breakeven_floor_pct:.2f}% 绝不变亏）"
-    # Tier 4: Trend Break
+    # Tier 4: Stall Time-Stop (bought 60+ min ago, never gained +0.5%, still underwater -> cut dead chop early)
+    if time_stop_minutes > 0 and hold_minutes >= time_stop_minutes and peak_gain_pct < 0.5 and gain_pct < 0.0:
+        return True, True, f"持仓满 {int(hold_minutes)} 分钟滞涨未启动（最高仅 +{peak_gain_pct:.2f}%，当前 {gain_pct:.2f}%），时间止损提前小亏撤退"
+    # Tier 5: Trend Break
     if trend_break:
         return True, False, trend_reason or "价格跌破生命线，趋势转弱离场"
     return False, False, ""
@@ -485,6 +495,17 @@ class FlagshipEngine:
                 with journal(self.database) as db:
                     db.execute("UPDATE flagship_state SET peak_price=? WHERE id=1", (peak_price,))
 
+            hold_minutes = 0.0
+            entry_iso = ledger.get("entry_time_utc") or ""
+            if entry_iso:
+                try:
+                    entry_dt = datetime.fromisoformat(entry_iso.replace("Z", "+00:00"))
+                    if entry_dt.tzinfo is None:
+                        entry_dt = entry_dt.replace(tzinfo=timezone.utc)
+                    hold_minutes = max(0.0, (utc_now() - entry_dt).total_seconds() / 60.0)
+                except ValueError:
+                    pass
+
             should_sell, is_sl, sell_reason = evaluate_exit_decision(
                 cfg=cfg,
                 entry_price=entry_price,
@@ -492,6 +513,7 @@ class FlagshipEngine:
                 peak_price=peak_price,
                 trend_break=(latest_event == -1),
                 trend_reason=latest_reason,
+                hold_minutes=hold_minutes,
             )
             if should_sell:
                 exit_key = f"{candle_key}:exit:{utc_now().strftime('%H%M%S')}"

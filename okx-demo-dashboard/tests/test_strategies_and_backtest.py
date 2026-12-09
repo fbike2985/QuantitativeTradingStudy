@@ -89,6 +89,18 @@ def test_three_tier_exit_decision_logic():
     sell, is_sl, _ = evaluate_exit_decision(cfg, entry_price=100.0, live_price=100.4, peak_price=100.5, trend_break=False)
     assert sell is False and is_sl is False
 
+    # 5. Stall time-stop: held >= 60m, never gained +0.5%, still underwater -> exit early with loss cooldown
+    sell, is_sl, reason = evaluate_exit_decision(
+        cfg, entry_price=100.0, live_price=99.7, peak_price=100.2, trend_break=False, hold_minutes=65.0
+    )
+    assert sell is True and is_sl is True and "时间止损" in reason
+
+    # 6. Stall time-stop does NOT fire if trade already rallied >= +0.5% or is currently in profit
+    sell, is_sl, _ = evaluate_exit_decision(
+        cfg, entry_price=100.0, live_price=100.1, peak_price=100.2, trend_break=False, hold_minutes=75.0
+    )
+    assert sell is False
+
 
 def test_backtester_with_three_tier_protection():
     candles = _make_uptrend_pullback_candles(160)
