@@ -83,17 +83,20 @@ class CredentialsPayload(BaseModel):
     passphrase: str
 
 
+_DEFAULT_FLAGSHIP = FlagshipConfig()
+
+
 class FlagshipConfigPayload(BaseModel):
-    instrument: str = "BTC-USDT"
-    bar: str = "5m"
-    order_usdt: float = Field(default=1000.0, ge=10.0)
-    stop_loss_pct: float = Field(default=1.2, ge=0.3, le=15.0)
-    breakeven_trigger_pct: float = Field(default=0.8, ge=0.2, le=10.0)
-    breakeven_floor_pct: float = Field(default=0.2, ge=0.0, le=5.0)
-    trailing_trigger_pct: float = Field(default=1.5, ge=0.5, le=20.0)
-    trailing_drop_pct: float = Field(default=0.45, ge=0.15, le=5.0)
-    cooldown_minutes: int = Field(default=30, ge=0, le=240)
-    tp_cooldown_minutes: int = Field(default=15, ge=0, le=120)
+    instrument: str = _DEFAULT_FLAGSHIP.instrument
+    bar: str = _DEFAULT_FLAGSHIP.bar
+    order_usdt: float = Field(default=_DEFAULT_FLAGSHIP.order_usdt, ge=10.0)
+    stop_loss_pct: float = Field(default=_DEFAULT_FLAGSHIP.stop_loss_pct, ge=0.3, le=20.0)
+    breakeven_trigger_pct: float = Field(default=_DEFAULT_FLAGSHIP.breakeven_trigger_pct, ge=0.0, le=15.0)
+    breakeven_floor_pct: float = Field(default=_DEFAULT_FLAGSHIP.breakeven_floor_pct, ge=0.0, le=10.0)
+    trailing_trigger_pct: float = Field(default=_DEFAULT_FLAGSHIP.trailing_trigger_pct, ge=0.5, le=25.0)
+    trailing_drop_pct: float = Field(default=_DEFAULT_FLAGSHIP.trailing_drop_pct, ge=0.15, le=10.0)
+    cooldown_minutes: int = Field(default=_DEFAULT_FLAGSHIP.cooldown_minutes, ge=0, le=2880)
+    tp_cooldown_minutes: int = Field(default=_DEFAULT_FLAGSHIP.tp_cooldown_minutes, ge=0, le=1440)
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -116,19 +119,19 @@ class AiProbePayload(BaseModel):
 
 
 class BacktestPayload(BaseModel):
-    instrument: str = "BTC-USDT"
-    bar: str = "5m"
-    limit: int = Field(default=288, ge=60, le=864)
+    instrument: str = _DEFAULT_FLAGSHIP.instrument
+    bar: str = _DEFAULT_FLAGSHIP.bar
+    limit: int = Field(default=960, ge=60, le=2200)
     params: dict[str, Any] = Field(default_factory=dict)
     initial_capital: float = Field(default=5000.0, ge=100.0)
-    order_usdt: float = Field(default=1000.0, ge=10.0)
-    stop_loss_pct: float = Field(default=1.6, ge=0.0, le=15.0)
-    breakeven_trigger_pct: float = Field(default=1.05, ge=0.0, le=10.0)
-    breakeven_floor_pct: float = Field(default=0.35, ge=0.0, le=5.0)
-    trailing_trigger_pct: float = Field(default=1.8, ge=0.0, le=20.0)
-    trailing_drop_pct: float = Field(default=0.5, ge=0.1, le=5.0)
-    cooldown_minutes: int = Field(default=20, ge=0, le=240)
-    tp_cooldown_minutes: int = Field(default=15, ge=0, le=120)
+    order_usdt: float = Field(default=_DEFAULT_FLAGSHIP.order_usdt, ge=10.0)
+    stop_loss_pct: float = Field(default=_DEFAULT_FLAGSHIP.stop_loss_pct, ge=0.0, le=20.0)
+    breakeven_trigger_pct: float = Field(default=_DEFAULT_FLAGSHIP.breakeven_trigger_pct, ge=0.0, le=15.0)
+    breakeven_floor_pct: float = Field(default=_DEFAULT_FLAGSHIP.breakeven_floor_pct, ge=0.0, le=10.0)
+    trailing_trigger_pct: float = Field(default=_DEFAULT_FLAGSHIP.trailing_trigger_pct, ge=0.0, le=25.0)
+    trailing_drop_pct: float = Field(default=_DEFAULT_FLAGSHIP.trailing_drop_pct, ge=0.1, le=10.0)
+    cooldown_minutes: int = Field(default=_DEFAULT_FLAGSHIP.cooldown_minutes, ge=0, le=2880)
+    tp_cooldown_minutes: int = Field(default=_DEFAULT_FLAGSHIP.tp_cooldown_minutes, ge=0, le=1440)
 
 
 # ---------------- Meta & Credentials ----------------
@@ -337,7 +340,7 @@ def api_flagship_reset_ledger():
 def api_market_chart(
     instrument: str | None = Query(None),
     bar: str | None = Query(None),
-    limit: int = Query(140, ge=60, le=300),
+    limit: int = Query(200, ge=60, le=400),
     params: str = Query("{}"),
 ):
     site, _ = load_site_and_credentials()
@@ -347,7 +350,7 @@ def api_market_chart(
     if inst not in INSTRUMENTS:
         raise HTTPException(status_code=400, detail="不支持的交易对。")
     if use_bar not in BARS:
-        raise HTTPException(status_code=400, detail="仅支持短线周期（1m/3m/5m/15m）。")
+        raise HTTPException(status_code=400, detail="不支持的 K 线周期。")
     try:
         parsed_params = json.loads(params) if params and params != "{}" else cfg.params
     except json.JSONDecodeError:
@@ -396,11 +399,11 @@ def api_backtest_run(payload: BacktestPayload):
     if payload.instrument not in INSTRUMENTS:
         raise HTTPException(status_code=400, detail="不支持的交易对。")
     if payload.bar not in BARS:
-        raise HTTPException(status_code=400, detail="仅支持短线周期。")
+        raise HTTPException(status_code=400, detail="不支持的 K 线周期。")
     bar_mins = BARS[payload.bar]["minutes"]
     cooldown_bars = max(0, int(round(payload.cooldown_minutes / bar_mins)))
     tp_cooldown_bars = max(0, int(round(payload.tp_cooldown_minutes / bar_mins)))
-    time_stop_bars = max(4, int(round(60 / bar_mins)))
+    time_stop_bars = 0 if payload.bar in ("15m", "1H", "4H") else max(4, int(round(60 / bar_mins)))
     try:
         candles = closed_candles(site, payload.instrument, bar=payload.bar, limit=payload.limit)
         report = run_backtest(

@@ -52,23 +52,26 @@ def fmt_iso_bj(iso_str: str) -> str:
 @dataclass
 class FlagshipConfig:
     instrument: str = "BTC-USDT"
-    bar: str = "5m"
+    bar: str = "15m"
     order_usdt: float = 1000.0
     stop_loss_pct: float = 2.0
-    breakeven_trigger_pct: float = 1.2
-    breakeven_floor_pct: float = 0.4
-    trailing_trigger_pct: float = 2.2
-    trailing_drop_pct: float = 0.6
-    cooldown_minutes: int = 30
-    tp_cooldown_minutes: int = 15
+    breakeven_trigger_pct: float = 0.0
+    breakeven_floor_pct: float = 0.0
+    trailing_trigger_pct: float = 3.2
+    trailing_drop_pct: float = 1.8
+    cooldown_minutes: int = 90
+    tp_cooldown_minutes: int = 0
     params: dict[str, Any] = field(default_factory=lambda: {
-        "trend_ema": 45,
-        "pullback_ema": 12,
-        "rsi_period": 7,
-        "rsi_entry": 55,
-        "vol_mult": 0.7,
-        "max_bias_pct": 1.6,
-        "htf_filter": 1,
+        "donchian_period": 30,
+        "trend_ema": 100,
+        "slope_bars": 8,
+        "adx_min": 15.0,
+        "vol_mult": 1.2,
+        "max_bias_atr": 5.0,
+        "atr_period": 14,
+        "sl_atr_mult": 2.2,
+        "trail_arm_atr_mult": 3.2,
+        "trail_drop_atr_mult": 1.8,
     })
     enabled: bool = True
 
@@ -76,16 +79,19 @@ class FlagshipConfig:
         if self.instrument not in INSTRUMENTS:
             raise OrderProblem("不支持的现货交易对。")
         if self.bar not in BARS:
-            raise OrderProblem("仅支持短线周期（1m / 3m / 5m / 15m）。")
+            raise OrderProblem("不支持的 K 线周期。")
         self.params = normalize_params("flagship_short", self.params)
         self.order_usdt = max(10.0, round(float(self.order_usdt), 2))
-        self.stop_loss_pct = max(0.3, min(15.0, round(float(self.stop_loss_pct), 2)))
-        self.breakeven_trigger_pct = max(0.2, min(10.0, round(float(self.breakeven_trigger_pct), 2)))
-        self.breakeven_floor_pct = max(0.0, min(self.breakeven_trigger_pct - 0.1, round(float(self.breakeven_floor_pct), 2)))
-        self.trailing_trigger_pct = max(self.breakeven_trigger_pct, min(20.0, round(float(self.trailing_trigger_pct), 2)))
-        self.trailing_drop_pct = max(0.15, min(5.0, round(float(self.trailing_drop_pct), 2)))
-        self.cooldown_minutes = max(0, min(240, int(self.cooldown_minutes)))
-        self.tp_cooldown_minutes = max(0, min(120, int(self.tp_cooldown_minutes)))
+        self.stop_loss_pct = max(0.3, min(20.0, round(float(self.stop_loss_pct), 2)))
+        self.breakeven_trigger_pct = max(0.0, min(15.0, round(float(self.breakeven_trigger_pct), 2)))
+        if self.breakeven_trigger_pct <= 0.0:
+            self.breakeven_floor_pct = 0.0
+        else:
+            self.breakeven_floor_pct = max(0.0, min(self.breakeven_trigger_pct - 0.1, round(float(self.breakeven_floor_pct), 2)))
+        self.trailing_trigger_pct = max(max(0.5, self.breakeven_trigger_pct), min(25.0, round(float(self.trailing_trigger_pct), 2)))
+        self.trailing_drop_pct = max(0.15, min(10.0, round(float(self.trailing_drop_pct), 2)))
+        self.cooldown_minutes = max(0, min(2880, int(self.cooldown_minutes)))
+        self.tp_cooldown_minutes = max(0, min(1440, int(self.tp_cooldown_minutes)))
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -136,8 +142,12 @@ def journal(path: Path):
             config_json TEXT NOT NULL,
             peak_price REAL NOT NULL DEFAULT 0,
             cooldown_until TEXT NOT NULL DEFAULT '',
-            last_buy_candle TEXT NOT NULL DEFAULT ''
+            last_buy_candle TEXT NOT NULL DEFAULT '',
+            entry_atr_abs REAL NOT NULL DEFAULT 0
         )""")
+        state_cols = {col["name"] for col in db.execute("PRAGMA table_info(flagship_state)")}
+        if "entry_atr_abs" not in state_cols:
+            db.execute("ALTER TABLE flagship_state ADD COLUMN entry_atr_abs REAL NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS orders(
             account TEXT NOT NULL, candle TEXT NOT NULL, side TEXT NOT NULL,
             client_id TEXT PRIMARY KEY, requested TEXT NOT NULL, status TEXT NOT NULL,
@@ -276,9 +286,10 @@ def evaluate_exit_decision(
     trend_break: bool,
     trend_reason: str = "",
     hold_minutes: float = 0.0,
-    time_stop_minutes: int = 60,
+    time_stop_minutes: int = 0,
+    entry_atr_abs: float = 0.0,
 ) -> tuple[bool, bool, str]:
-    """Pure function for exit check (SL / Trailing TP / Breakeven / Stall Time-Stop / Trend Break)."""
+    """Pure function for exit check: ATR Right-Tail SL/Trailing (primary) or fixed-% fallback."""
     if entry_price <= 0 or live_price <= 0:
         return False, False, ""
     effective_peak = max(peak_price, live_price, entry_price)
@@ -286,16 +297,37 @@ def evaluate_exit_decision(
     peak_gain_pct = (effective_peak - entry_price) / entry_price * 100.0
     drop_from_peak_pct = (effective_peak - live_price) / effective_peak * 100.0
 
+    sl_atr_mult = float((cfg.params or {}).get("sl_atr_mult", 0.0))
+    tr_arm_mult = float((cfg.params or {}).get("trail_arm_atr_mult", 0.0))
+    tr_drop_mult = float((cfg.params or {}).get("trail_drop_atr_mult", 0.0))
+
+    # Primary mode: Pure ATR Right-Tail Exit (no tight breakeven choking)
+    if entry_atr_abs > 0 and sl_atr_mult > 0:
+        sl_price = entry_price - sl_atr_mult * entry_atr_abs
+        tr_arm_price = entry_price + tr_arm_mult * entry_atr_abs
+        tr_stop_price = effective_peak - tr_drop_mult * entry_atr_abs
+        if live_price <= sl_price:
+            return True, True, (
+                f"跌破 {sl_atr_mult:.1f}×ATR 硬止损线（${sl_price:,.2f}，当前 {gain_pct:.2f}%），"
+                f"止损离场并进入 {cfg.cooldown_minutes} 分钟冷静期"
+            )
+        if tr_arm_mult > 0 and tr_drop_mult > 0 and effective_peak >= tr_arm_price and live_price <= tr_stop_price:
+            return True, False, (
+                f"ATR 右尾追踪止盈落袋（最高曾赚 +{peak_gain_pct:.2f}%，从高点回撤 {tr_drop_mult:.1f}×ATR 触及 ${tr_stop_price:,.2f}）"
+            )
+        return False, False, ""
+
+    # Fallback fixed-% mode (for legacy configs / unit tests)
     # Tier 1: Hard Stop-Loss
     if cfg.stop_loss_pct > 0 and gain_pct <= -cfg.stop_loss_pct:
         return True, True, f"跌破止损线（{gain_pct:.2f}%），立刻割肉并进入 {cfg.cooldown_minutes} 分钟冷静期"
     # Tier 2: Trailing Take-Profit
     if cfg.trailing_trigger_pct > 0 and peak_gain_pct >= cfg.trailing_trigger_pct and drop_from_peak_pct >= cfg.trailing_drop_pct:
         return True, False, f"移动追踪止盈落袋（最高曾赚 +{peak_gain_pct:.2f}%，回撤 {drop_from_peak_pct:.2f}% 锁利）"
-    # Tier 3: Breakeven Shield
+    # Tier 3: Breakeven Shield (only when explicitly enabled > 0)
     if cfg.breakeven_trigger_pct > 0 and peak_gain_pct >= cfg.breakeven_trigger_pct and gain_pct <= cfg.breakeven_floor_pct:
         return True, False, f"触发保本锁利（曾赚 +{peak_gain_pct:.2f}%，守住 +{cfg.breakeven_floor_pct:.2f}% 绝不变亏）"
-    # Tier 4: Stall Time-Stop (bought 60+ min ago, never gained +0.5%, still underwater -> cut dead chop early)
+    # Tier 4: Stall Time-Stop (only when explicitly enabled > 0)
     if time_stop_minutes > 0 and hold_minutes >= time_stop_minutes and peak_gain_pct < 0.5 and gain_pct < 0.0:
         return True, True, f"持仓满 {int(hold_minutes)} 分钟滞涨未启动（最高仅 +{peak_gain_pct:.2f}%，当前 {gain_pct:.2f}%），时间止损提前小亏撤退"
     # Tier 5: Trend Break
@@ -319,22 +351,23 @@ class FlagshipEngine:
         }
 
     def load_config(self) -> FlagshipConfig:
+        defaults = FlagshipConfig()
         with journal(self.database) as db:
             row = _ensure_state_row(db)
             raw = json.loads(row["config_json"])
         return FlagshipConfig(
-            instrument=raw.get("instrument", "BTC-USDT"),
-            bar=raw.get("bar", "5m"),
-            order_usdt=float(raw.get("order_usdt", 1000.0)),
-            stop_loss_pct=float(raw.get("stop_loss_pct", 1.2)),
-            breakeven_trigger_pct=float(raw.get("breakeven_trigger_pct", 0.8)),
-            breakeven_floor_pct=float(raw.get("breakeven_floor_pct", 0.2)),
-            trailing_trigger_pct=float(raw.get("trailing_trigger_pct", 1.5)),
-            trailing_drop_pct=float(raw.get("trailing_drop_pct", 0.55)),
-            cooldown_minutes=int(raw.get("cooldown_minutes", 25)),
-            tp_cooldown_minutes=int(raw.get("tp_cooldown_minutes", 15)),
+            instrument=raw.get("instrument", defaults.instrument),
+            bar=raw.get("bar", defaults.bar),
+            order_usdt=float(raw.get("order_usdt", defaults.order_usdt)),
+            stop_loss_pct=float(raw.get("stop_loss_pct", defaults.stop_loss_pct)),
+            breakeven_trigger_pct=float(raw.get("breakeven_trigger_pct", defaults.breakeven_trigger_pct)),
+            breakeven_floor_pct=float(raw.get("breakeven_floor_pct", defaults.breakeven_floor_pct)),
+            trailing_trigger_pct=float(raw.get("trailing_trigger_pct", defaults.trailing_trigger_pct)),
+            trailing_drop_pct=float(raw.get("trailing_drop_pct", defaults.trailing_drop_pct)),
+            cooldown_minutes=int(raw.get("cooldown_minutes", defaults.cooldown_minutes)),
+            tp_cooldown_minutes=int(raw.get("tp_cooldown_minutes", defaults.tp_cooldown_minutes)),
             params=raw.get("params") or {},
-            enabled=bool(raw.get("enabled", True)),
+            enabled=bool(raw.get("enabled", defaults.enabled)),
         ).normalized()
 
     def save_config(self, cfg: FlagshipConfig) -> FlagshipConfig:
@@ -453,8 +486,8 @@ class FlagshipEngine:
             self._reconcile(site, creds, pending)
             return
 
-        candles = closed_candles(site, cfg.instrument, bar=cfg.bar, limit=240)
-        if len(candles) < 60:
+        candles = closed_candles(site, cfg.instrument, bar=cfg.bar, limit=260)
+        if len(candles) < 120:
             self._update_runtime(status_text="历史 K 线样本不足，等待交易所补充数据。")
             return
 
@@ -464,6 +497,7 @@ class FlagshipEngine:
         last_close = float(candles["收盘"].iloc[-1])
         latest_event = ev["events"][-1]
         latest_reason = ev["event_reasons"][-1]
+        latest_atr_abs = float(ev["atr_abs"][-1]) if ev.get("atr_abs") else 0.0
         summary = ev["summary"]
 
         self._update_runtime(candle=candle_key, last_close=last_close, summary=summary)
@@ -471,6 +505,7 @@ class FlagshipEngine:
         with journal(self.database) as db:
             state_row = _ensure_state_row(db)
             peak_price = float(state_row["peak_price"] or 0.0)
+            entry_atr_abs = float(state_row["entry_atr_abs"] or 0.0)
             cooldown_str = state_row["cooldown_until"] or ""
             last_buy_candle = state_row["last_buy_candle"] or ""
             ledger = compute_ledger(db, cfg.instrument)
@@ -478,7 +513,7 @@ class FlagshipEngine:
         owned = ledger["qty"]
         entry_price = float(ledger["avg_entry"]) if ledger["avg_entry"] is not None else 0.0
 
-        # Live tick price for real-time 3-tier exit
+        # Live tick price for real-time ATR SL / trailing exit
         live_price = last_close
         try:
             with closing(demo_client(site)) as pub_client:
@@ -490,6 +525,10 @@ class FlagshipEngine:
 
         # --- CASE 1: HOLDING POSITION ---
         if owned > 0 and entry_price > 0:
+            if entry_atr_abs <= 0 and latest_atr_abs > 0:
+                entry_atr_abs = latest_atr_abs
+                with journal(self.database) as db:
+                    db.execute("UPDATE flagship_state SET entry_atr_abs=? WHERE id=1", (entry_atr_abs,))
             if live_price > peak_price:
                 peak_price = live_price
                 with journal(self.database) as db:
@@ -514,12 +553,12 @@ class FlagshipEngine:
                 trend_break=(latest_event == -1),
                 trend_reason=latest_reason,
                 hold_minutes=hold_minutes,
+                time_stop_minutes=0,
+                entry_atr_abs=entry_atr_abs,
             )
             if should_sell:
                 exit_key = f"{candle_key}:exit:{utc_now().strftime('%H%M%S')}"
                 is_tp = (not is_sl) and ("追踪止盈" in sell_reason or "保本" in sell_reason)
-                # ANY losing exit (including Tier-4 trend-break exit at a loss) triggers full loss cooldown
-                # to prevent chop-market whipsaw re-entries (e.g. selling at loss and rebuying 5 mins later).
                 is_loss_exit = is_sl or (not is_tp and live_price <= entry_price * 1.002)
                 self._submit_order(
                     site=site,
@@ -535,25 +574,33 @@ class FlagshipEngine:
                 return
 
             gain_pct = (live_price - entry_price) / entry_price * 100.0
-            peak_gain_pct = (max(peak_price, live_price) - entry_price) / entry_price * 100.0
-            if peak_gain_pct >= cfg.trailing_trigger_pct:
-                self._update_runtime(
-                    status_text=f"正在追踪止盈保护中！最高曾赚 +{peak_gain_pct:.2f}%，若回撤 {cfg.trailing_drop_pct:.2f}% 立刻锁利落袋。"
-                )
-            elif peak_gain_pct >= cfg.breakeven_trigger_pct:
-                self._update_runtime(
-                    status_text=f"保本盾已激活！曾赚 +{peak_gain_pct:.2f}%，最差也会守住 +{cfg.breakeven_floor_pct:.2f}% 离场，不会变亏。"
-                )
+            eff_peak = max(peak_price, live_price)
+            peak_gain_pct = (eff_peak - entry_price) / entry_price * 100.0
+            sl_m = float(cfg.params.get("sl_atr_mult", 1.5))
+            arm_m = float(cfg.params.get("trail_arm_atr_mult", 2.5))
+            drop_m = float(cfg.params.get("trail_drop_atr_mult", 1.5))
+            if entry_atr_abs > 0 and sl_m > 0:
+                sl_px = entry_price - sl_m * entry_atr_abs
+                arm_px = entry_price + arm_m * entry_atr_abs
+                tr_px = eff_peak - drop_m * entry_atr_abs
+                if eff_peak >= arm_px:
+                    self._update_runtime(
+                        status_text=f"ATR 右尾追踪已启动！最高 +{peak_gain_pct:.2f}%，当前动态止盈线 ${tr_px:,.2f}（回撤 {drop_m:.1f}×ATR 锁利）。"
+                    )
+                else:
+                    self._update_runtime(
+                        status_text=f"波段持仓中（当前 {gain_pct:+.2f}%）。硬止损 ${sl_px:,.2f}（{sl_m:.1f}×ATR），涨过 ${arm_px:,.2f}（+{arm_m:.1f}×ATR）启动右尾追踪。"
+                    )
             else:
                 self._update_runtime(
-                    status_text=f"持仓观察中（当前 {gain_pct:+.2f}%）。涨到 +{cfg.breakeven_trigger_pct:.1f}% 自动开启保本盾，跌到 -{cfg.stop_loss_pct:.1f}% 立即止损。"
+                    status_text=f"持仓观察中（当前 {gain_pct:+.2f}%）。跌破 -{cfg.stop_loss_pct:.1f}% 止损。"
                 )
             return
 
         # --- CASE 2: FLAT (NO POSITION) ---
-        if peak_price > 0:
+        if peak_price > 0 or entry_atr_abs > 0:
             with journal(self.database) as db:
-                db.execute("UPDATE flagship_state SET peak_price=0 WHERE id=1")
+                db.execute("UPDATE flagship_state SET peak_price=0, entry_atr_abs=0 WHERE id=1")
 
         # Check stop-loss / take-profit cooldown
         if cooldown_str:
@@ -571,7 +618,7 @@ class FlagshipEngine:
                         )
                     else:
                         self._update_runtime(
-                            status_text=f"刚触发过止损，冷静期还剩 {mins} 分钟（期间禁止买入，彻底防止连续接飞刀）。"
+                            status_text=f"刚触发过止损，冷静期还剩 {mins} 分钟（期间禁止买入，防止假突破连续扫损）。"
                         )
                     return
             except ValueError:
@@ -586,8 +633,9 @@ class FlagshipEngine:
                 side="buy",
                 candle_key=candle_key,
                 owned=Decimal("0"),
-                reason=latest_reason or "顺势回调企稳，触发短线买点",
+                reason=latest_reason or f"{cfg.bar} 五因子放量突破，顺势短线做多",
                 is_stop_loss=False,
+                entry_atr_abs=latest_atr_abs,
             )
             return
 
@@ -604,6 +652,7 @@ class FlagshipEngine:
         reason: str,
         is_stop_loss: bool,
         is_take_profit: bool = False,
+        entry_atr_abs: float = 0.0,
     ) -> None:
         base_ccy, quote_ccy = cfg.instrument.split("-")
         with closing(demo_client(site, credentials)) as client:
@@ -620,9 +669,20 @@ class FlagshipEngine:
                 sellable = min(owned, avail_base)
                 amount = (sellable / lot).to_integral_value(rounding=ROUND_DOWN) * lot
                 if amount < minimum:
+                    dust_id = "DUST" + uuid4().hex[:28]
+                    dust_candle = f"dust:{utc_now().strftime('%Y%m%dT%H%M%S.%f')}"
                     with journal(self.database) as db:
+                        if owned > 0:
+                            db.execute(
+                                """INSERT OR IGNORE INTO orders
+                                   (account,candle,side,client_id,requested,status,created,order_id,filled,delta_btc,avg_price,delta_usdt,instrument,strategy_id,reason,bot_id)
+                                   VALUES (?,?,?,?,?,'filled',?,'',?,?, '0','0',?,?,?,?)""",
+                                (FLAGSHIP_ACCOUNT, dust_candle, "sell", dust_id, str(owned), utc_now().isoformat(),
+                                 str(owned), str(-owned), cfg.instrument, "flagship_short",
+                                 "剩余零头低于最小下单量，自动核销清仓", FLAGSHIP_ACCOUNT),
+                            )
                         db.execute("UPDATE flagship_state SET peak_price=0 WHERE id=1")
-                    self._update_runtime(status_text="剩余零头低于最小下单量，已视为清仓。")
+                    self._update_runtime(status_text="剩余零头低于最小下单量，已核销账本并视为清仓。")
                     return
 
             client_id = "FLG" + uuid4().hex[:29]
@@ -662,7 +722,10 @@ class FlagshipEngine:
             with journal(self.database) as db:
                 db.execute("UPDATE orders SET status='已受理',order_id=? WHERE client_id=?", (order_id, client_id))
                 if side == "buy":
-                    db.execute("UPDATE flagship_state SET last_buy_candle=?, peak_price=0 WHERE id=1", (candle_key,))
+                    db.execute(
+                        "UPDATE flagship_state SET last_buy_candle=?, peak_price=0, entry_atr_abs=? WHERE id=1",
+                        (candle_key, float(entry_atr_abs)),
+                    )
                 else:
                     if is_stop_loss and cfg.cooldown_minutes > 0:
                         cd_until = f"sl|{(utc_now() + timedelta(minutes=cfg.cooldown_minutes)).isoformat()}"
@@ -670,7 +733,7 @@ class FlagshipEngine:
                         cd_until = f"tp|{(utc_now() + timedelta(minutes=cfg.tp_cooldown_minutes)).isoformat()}"
                     else:
                         cd_until = ""
-                    db.execute("UPDATE flagship_state SET peak_price=0, cooldown_until=? WHERE id=1", (cd_until,))
+                    db.execute("UPDATE flagship_state SET peak_price=0, entry_atr_abs=0, cooldown_until=? WHERE id=1", (cd_until,))
                 pending = _open_order(db)
 
         self._reconcile(site, credentials, pending)
@@ -723,6 +786,7 @@ class FlagshipEngine:
         with journal(self.database) as db:
             state_row = _ensure_state_row(db)
             peak_price = float(state_row["peak_price"] or 0.0)
+            entry_atr_abs = float(state_row["entry_atr_abs"] or 0.0)
             cooldown_str = state_row["cooldown_until"] or ""
             ledger = compute_ledger(db, cfg.instrument)
 
@@ -753,28 +817,44 @@ class FlagshipEngine:
         denom = max(cost_basis, float(cfg.order_usdt))
         total_pnl_pct = (total_pnl / denom * 100.0) if ((ledger["buy_count"] + ledger["sell_count"]) > 0 and denom > 0) else 0.0
 
-        # Protection levels when holding
+        # Protection levels when holding (ATR right-tail primary, fixed-% fallback)
         protection = None
         if qty > 0 and entry_price:
             eff_peak = max(peak_price, mark_price or entry_price, entry_price)
             peak_gain_pct = (eff_peak - entry_price) / entry_price * 100.0
-            stop_price = entry_price * (1.0 - cfg.stop_loss_pct / 100.0)
-            breakeven_trigger_price = entry_price * (1.0 + cfg.breakeven_trigger_pct / 100.0)
-            breakeven_floor_price = entry_price * (1.0 + cfg.breakeven_floor_pct / 100.0)
-            trailing_trigger_price = entry_price * (1.0 + cfg.trailing_trigger_pct / 100.0)
-            trailing_stop_price = eff_peak * (1.0 - cfg.trailing_drop_pct / 100.0)
+            sl_m = float(cfg.params.get("sl_atr_mult", 1.5))
+            arm_m = float(cfg.params.get("trail_arm_atr_mult", 2.5))
+            drop_m = float(cfg.params.get("trail_drop_atr_mult", 1.5))
+            if entry_atr_abs > 0 and sl_m > 0:
+                stop_price = entry_price - sl_m * entry_atr_abs
+                trailing_trigger_price = entry_price + arm_m * entry_atr_abs
+                trailing_stop_price = eff_peak - drop_m * entry_atr_abs
+                breakeven_trigger_price = trailing_trigger_price
+                stage = "normal"
+                active_exit_price = stop_price
+                active_exit_label = f"ATR 硬止损 ({sl_m:.1f}×ATR)"
+                if eff_peak >= trailing_trigger_price:
+                    stage = "trailing"
+                    active_exit_price = trailing_stop_price
+                    active_exit_label = f"ATR 右尾追踪线（回撤 {drop_m:.1f}×ATR）"
+            else:
+                stop_price = entry_price * (1.0 - cfg.stop_loss_pct / 100.0)
+                breakeven_trigger_price = entry_price * (1.0 + cfg.breakeven_trigger_pct / 100.0)
+                breakeven_floor_price = entry_price * (1.0 + cfg.breakeven_floor_pct / 100.0)
+                trailing_trigger_price = entry_price * (1.0 + cfg.trailing_trigger_pct / 100.0)
+                trailing_stop_price = eff_peak * (1.0 - cfg.trailing_drop_pct / 100.0)
 
-            stage = "normal"
-            active_exit_price = stop_price
-            active_exit_label = f"硬止损 (-{cfg.stop_loss_pct}%)"
-            if peak_gain_pct >= cfg.trailing_trigger_pct:
-                stage = "trailing"
-                active_exit_price = trailing_stop_price
-                active_exit_label = f"追踪止盈线（最高回撤 {cfg.trailing_drop_pct}%）"
-            elif peak_gain_pct >= cfg.breakeven_trigger_pct:
-                stage = "breakeven"
-                active_exit_price = breakeven_floor_price
-                active_exit_label = f"保本锁利线 (+{cfg.breakeven_floor_pct}%)"
+                stage = "normal"
+                active_exit_price = stop_price
+                active_exit_label = f"硬止损 (-{cfg.stop_loss_pct}%)"
+                if peak_gain_pct >= cfg.trailing_trigger_pct:
+                    stage = "trailing"
+                    active_exit_price = trailing_stop_price
+                    active_exit_label = f"追踪止盈线（最高回撤 {cfg.trailing_drop_pct}%）"
+                elif cfg.breakeven_trigger_pct > 0 and peak_gain_pct >= cfg.breakeven_trigger_pct:
+                    stage = "breakeven"
+                    active_exit_price = breakeven_floor_price
+                    active_exit_label = f"保本锁利线 (+{cfg.breakeven_floor_pct}%)"
 
             protection = {
                 "stage": stage,

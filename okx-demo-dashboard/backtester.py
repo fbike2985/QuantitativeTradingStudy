@@ -10,9 +10,11 @@ import pandas as pd
 
 from okx_reader import BARS
 from strategies import evaluate_strategy
+from strategy_runner import FlagshipConfig
 
 
 BEIJING_OFFSET = timedelta(hours=8)
+_DEFAULT_CFG = FlagshipConfig()
 
 
 def _fmt_bj(ts: pd.Timestamp) -> str:
@@ -23,20 +25,22 @@ def run_backtest(
     candles: pd.DataFrame,
     strategy_id: str = "flagship_short",
     params: dict[str, Any] | None = None,
-    bar: str = "5m",
+    bar: str = _DEFAULT_CFG.bar,
     initial_capital: float = 5000.0,
-    order_usdt: float = 1000.0,
-    stop_loss_pct: float = 1.2,
-    breakeven_trigger_pct: float = 0.8,
-    breakeven_floor_pct: float = 0.2,
-    trailing_trigger_pct: float = 1.5,
-    trailing_drop_pct: float = 0.45,
+    order_usdt: float = _DEFAULT_CFG.order_usdt,
+    stop_loss_pct: float = _DEFAULT_CFG.stop_loss_pct,
+    breakeven_trigger_pct: float = _DEFAULT_CFG.breakeven_trigger_pct,
+    breakeven_floor_pct: float = _DEFAULT_CFG.breakeven_floor_pct,
+    trailing_trigger_pct: float = _DEFAULT_CFG.trailing_trigger_pct,
+    trailing_drop_pct: float = _DEFAULT_CFG.trailing_drop_pct,
     cooldown_bars: int = 6,
-    tp_cooldown_bars: int = 3,
-    time_stop_bars: int = 12,
+    tp_cooldown_bars: int = 0,
+    time_stop_bars: int = 0,
     fee_rate: float = 0.001,
+    slippage_bps: float = 1.0,
+    macro_candles: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Simulate the exact flagship short-term logic (event-driven + 3-tier exit + stall time-stop + SL/TP cooldown)."""
+    """Conservative no-lookahead simulation of the 15m Multi-Factor Donchian Breakout + ATR Right-Tail Trailing strategy."""
     if candles is None or len(candles) < 30:
         raise ValueError("历史 K 线数据不足，至少需要 30 根已收盘 K 线。")
 
@@ -50,11 +54,19 @@ def run_backtest(
     cooldown_bars = max(0, int(cooldown_bars))
     tp_cooldown_bars = max(0, int(tp_cooldown_bars))
     time_stop_bars = max(0, int(time_stop_bars))
+    slip = max(0.0, float(slippage_bps)) / 10000.0
 
-    evaluation = evaluate_strategy(candles, strategy_id, params, bar=bar)
+    evaluation = evaluate_strategy(candles, strategy_id, params, bar=bar, macro_candles=macro_candles)
     events = evaluation["events"]
     reasons = evaluation["event_reasons"]
+    ev_params = evaluation.get("params") or {}
+    sl_atr_mult = float(ev_params.get("sl_atr_mult", 0.0))
+    tr_arm_mult = float(ev_params.get("trail_arm_atr_mult", 0.0))
+    tr_drop_mult = float(ev_params.get("trail_drop_atr_mult", 0.0))
+    atr_abs_list = evaluation.get("atr_abs") or [0.0] * len(candles)
+    use_atr_exits = (sl_atr_mult > 0) and (be_trig <= 0.0)
 
+    opens = (candles["开盘"] if "开盘" in candles.columns else candles["open"]).astype(float).tolist()
     closes = (candles["收盘"] if "收盘" in candles.columns else candles["close"]).astype(float).tolist()
     highs = (candles["最高"] if "最高" in candles.columns else candles["high"]).astype(float).tolist()
     lows = (candles["最低"] if "最低" in candles.columns else candles["low"]).astype(float).tolist()
@@ -66,6 +78,7 @@ def run_backtest(
     entry_time = ""
     entry_cost = 0.0
     peak_price = 0.0
+    entry_atr_abs = 0.0
     entry_idx = -1
     cooldown_until_idx = -1
 
@@ -79,6 +92,7 @@ def run_backtest(
     peak_equity = initial_capital
 
     for i in range(len(closes)):
+        open_px = opens[i]
         price = closes[i]
         hi = highs[i]
         lo = lows[i]
@@ -87,37 +101,53 @@ def run_backtest(
 
         exited_this_bar = False
         if qty > 0:
-            peak_price = max(peak_price, hi)
-            peak_gain = (peak_price - entry_price) / entry_price
+            # Conservative intra-bar ordering: use ONLY peak known at bar open (prior highs + current open)
+            # when testing SL / Trailing / Breakeven against this bar's low. Never assume hi happened before lo.
+            known_peak = max(peak_price, open_px)
+            known_peak_gain = (known_peak - entry_price) / entry_price
             exit_price = None
             exit_reason = ""
             hit_stop_loss = False
             hit_take_profit = False
 
-            # Tier 1: Hard Stop-Loss
-            if sl > 0 and lo <= entry_price * (1.0 - sl):
-                exit_price = entry_price * (1.0 - sl)
-                exit_reason = f"触发硬止损 (-{stop_loss_pct:.1f}%)"
-                hit_stop_loss = True
-            # Tier 2: Trailing Take-Profit (after peak gain >= trailing_trigger_pct)
-            elif tr_trig > 0 and tr_drop > 0 and peak_gain >= tr_trig and lo <= peak_price * (1.0 - tr_drop):
-                exit_price = max(price, peak_price * (1.0 - tr_drop))
-                exit_reason = f"移动追踪止盈（最高 +{peak_gain * 100:.2f}%，回撤 {trailing_drop_pct:.2f}% 锁利）"
-                hit_take_profit = True
-            # Tier 3: Breakeven Shield (after peak gain >= breakeven_trigger_pct)
-            elif be_trig > 0 and peak_gain >= be_trig and lo <= entry_price * (1.0 + be_floor):
-                exit_price = entry_price * (1.0 + be_floor)
-                exit_reason = f"保本锁利离场（曾涨 +{peak_gain * 100:.2f}%，守住 +{breakeven_floor_pct:.2f}%）"
-                hit_take_profit = True
-            # Tier 4: Stall Time-Stop (60m+ held, peak < +0.5%, still losing -> cut dead chop early)
-            elif time_stop_bars > 0 and entry_idx >= 0 and (i - entry_idx) >= time_stop_bars and peak_gain < 0.005 and price < entry_price:
-                exit_price = price
-                exit_reason = f"滞涨时间止损（持仓 {i - entry_idx} 根未启动，提前小亏撤退）"
-                hit_stop_loss = True
-            # Tier 5: Trend Break Sell
-            elif events[i] == -1:
-                exit_price = price
-                exit_reason = reasons[i] or "跌破生命线趋势离场"
+            if use_atr_exits and entry_atr_abs > 0:
+                # Primary mode: Pure ATR Right-Tail SL + Trailing (NO tight breakeven shield)
+                sl_trigger_px = entry_price - sl_atr_mult * entry_atr_abs
+                tr_armed = tr_arm_mult > 0 and (known_peak - entry_price) >= tr_arm_mult * entry_atr_abs
+                tr_stop_px = known_peak - tr_drop_mult * entry_atr_abs
+                if lo <= sl_trigger_px:
+                    exit_price = min(open_px, sl_trigger_px) * (1.0 - slip)
+                    exit_reason = f"触发 {sl_atr_mult:.1f}×ATR 硬止损"
+                    hit_stop_loss = True
+                elif tr_armed and tr_drop_mult > 0 and lo <= tr_stop_px:
+                    exit_price = min(open_px, tr_stop_px) * (1.0 - slip)
+                    exit_reason = f"ATR 右尾追踪止盈（最高 +{known_peak_gain * 100:.2f}%，回撤 {tr_drop_mult:.1f}×ATR 锁利）"
+                    hit_take_profit = True
+            else:
+                # Fallback fixed-% mode (for legacy callers / explicit breakeven tests)
+                sl_trigger_px = entry_price * (1.0 - sl)
+                if sl > 0 and lo <= sl_trigger_px:
+                    exit_price = min(open_px, sl_trigger_px) * (1.0 - slip)
+                    exit_reason = f"触发硬止损 (-{stop_loss_pct:.1f}%)"
+                    hit_stop_loss = True
+                elif tr_trig > 0 and tr_drop > 0 and known_peak_gain >= tr_trig and lo <= known_peak * (1.0 - tr_drop):
+                    exit_price = min(open_px, known_peak * (1.0 - tr_drop)) * (1.0 - slip)
+                    exit_reason = f"移动追踪止盈（最高 +{known_peak_gain * 100:.2f}%，回撤 {trailing_drop_pct:.2f}% 锁利）"
+                    hit_take_profit = True
+                elif be_trig > 0 and known_peak_gain >= be_trig and lo <= entry_price * (1.0 + be_floor):
+                    exit_price = min(open_px, entry_price * (1.0 + be_floor)) * (1.0 - slip)
+                    exit_reason = f"保本锁利离场（曾涨 +{known_peak_gain * 100:.2f}%，守住 +{breakeven_floor_pct:.2f}%）"
+                    hit_take_profit = True
+                elif time_stop_bars > 0 and entry_idx >= 0 and (i - entry_idx) >= time_stop_bars and max(known_peak_gain, (hi - entry_price) / entry_price) < 0.005 and price < entry_price:
+                    exit_price = price * (1.0 - slip)
+                    exit_reason = f"滞涨时间止损（持仓 {i - entry_idx} 根未启动，提前小亏撤退）"
+                    hit_stop_loss = True
+                elif events[i] == -1:
+                    exit_price = price * (1.0 - slip)
+                    exit_reason = reasons[i] or "跌破生命线趋势离场"
+
+            # Update peak_price AFTER evaluating exits on this bar
+            peak_price = max(peak_price, hi)
 
             if exit_price is not None:
                 gross = qty * exit_price
@@ -147,23 +177,26 @@ def run_backtest(
                 entry_price = 0.0
                 entry_cost = 0.0
                 peak_price = 0.0
+                entry_atr_abs = 0.0
                 entry_idx = -1
                 exited_this_bar = True
-                if (hit_stop_loss or pnl <= 0) and cooldown_bars > 0:
+                if hit_stop_loss and cooldown_bars > 0:
                     cooldown_until_idx = i + cooldown_bars
                 elif hit_take_profit and tp_cooldown_bars > 0:
                     cooldown_until_idx = i + tp_cooldown_bars
 
-        # Event-driven fresh buy (respecting cooldown)
+        # Event-driven fresh buy (respecting cooldown, with entry slippage)
         if qty == 0 and not exited_this_bar and i > cooldown_until_idx and events[i] == 1 and cash >= 10.0:
             budget = min(cash, order_usdt)
             fee = budget * fee_rate
             net_spend = budget - fee
-            if net_spend > 0 and price > 0:
-                qty = net_spend / price
+            buy_px = price * (1.0 + slip)
+            if net_spend > 0 and buy_px > 0:
+                qty = net_spend / buy_px
                 cash -= budget
-                entry_price = price
-                peak_price = price
+                entry_price = buy_px
+                peak_price = buy_px
+                entry_atr_abs = float(atr_abs_list[i]) if i < len(atr_abs_list) else 0.0
                 entry_time = ts_label
                 entry_cost = budget
                 entry_idx = i
@@ -171,7 +204,7 @@ def run_backtest(
                     "index": i,
                     "time": ts_label,
                     "side": "buy",
-                    "price": round(price, 2),
+                    "price": round(buy_px, 2),
                     "reason": reasons[i] or "顺势回调买点",
                 })
 
@@ -207,6 +240,10 @@ def run_backtest(
     profit_factor = (sum(t["pnl"] for t in wins) / max(abs(sum(t["pnl"] for t in losses)), 1e-9)) if losses else (
         99.0 if wins else 0.0
     )
+    closed_pnl_sum = sum(t["pnl"] for t in trades)
+    net_per_trade = (closed_pnl_sum / len(trades)) if trades else 0.0
+    rt_cost = max(order_usdt * (fee_rate * 2.0 + slip * 2.0), 1e-9)
+    net_to_cost_ratio = (net_per_trade / rt_cost) if trades else 0.0
 
     return {
         "strategy_id": evaluation["strategy_id"],
@@ -227,6 +264,8 @@ def run_backtest(
             "trade_count": len(trades),
             "win_rate_pct": round(win_rate_pct, 1),
             "profit_factor": round(min(profit_factor, 99.0), 2),
+            "net_per_trade_usd": round(net_per_trade, 2),
+            "net_to_cost_ratio": round(net_to_cost_ratio, 2),
             "open_position": qty > 0,
         },
         "series": {

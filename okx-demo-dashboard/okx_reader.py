@@ -23,9 +23,11 @@ BARS = {
     "1m": {"label": "1 分钟", "minutes": 1, "periods_per_year": 365 * 1440},
     "3m": {"label": "3 分钟", "minutes": 3, "periods_per_year": 365 * 480},
     "5m": {"label": "5 分钟", "minutes": 5, "periods_per_year": 365 * 288},
-    "15m": {"label": "15 分钟", "minutes": 15, "periods_per_year": 365 * 96},
+    "15m": {"label": "15 分钟（短线旗舰推荐）", "minutes": 15, "periods_per_year": 365 * 96},
+    "1H": {"label": "1 小时", "minutes": 60, "periods_per_year": 365 * 24},
+    "4H": {"label": "4 小时（长波段）", "minutes": 240, "periods_per_year": 365 * 6},
 }
-INTERNAL_BARS = set(BARS) | {"1H", "1D", "1Dutc"}
+INTERNAL_BARS = set(BARS) | {"1D", "1Dutc"}
 
 _FX_CACHE = {"rate": 7.25, "ts": 0.0, "source": "参考汇率"}
 _CANDLE_CACHE: dict[tuple[str, str, str, int], tuple[float, pd.DataFrame]] = {}
@@ -136,16 +138,17 @@ def demo_client(site, credentials=None):
     return client
 
 
-def closed_candles(site, instrument, bar="1H", limit=120):
-    """Fetch up to `limit` confirmed closed candles (supports up to 900 via pagination + 502 retry/cache)."""
+def closed_candles(site, instrument, bar="15m", limit=120):
+    """Fetch up to `limit` confirmed closed candles (supports up to 2200 via history pagination + retry/cache)."""
     if bar not in INTERNAL_BARS:
-        bar = "5m"
-    target = max(20, min(int(limit), 900))
+        bar = "15m"
+    target = max(20, min(int(limit), 2200))
     cache_key = (site, instrument, bar, target)
+    cache_ttl = 60.0 if bar in ("1H", "4H", "1D", "1Dutc") else 6.0
     now = time.time()
     with _CACHE_LOCK:
         cached = _CANDLE_CACHE.get(cache_key)
-        if cached and (now - cached[0]) < 6.0:
+        if cached and (now - cached[0]) < cache_ttl:
             return cached[1].copy()
 
     last_exc = None
@@ -153,13 +156,18 @@ def closed_candles(site, instrument, bar="1H", limit=120):
         try:
             collected = []
             after = None
+            page = 0
             with closing(demo_client(site)) as client:
-                while len(collected) < target:
+                while len(collected) < target and page < 40:
                     batch = min(100, target - len(collected) + 5)
                     params = {"instId": instrument, "bar": bar, "limit": str(batch)}
                     if after is not None:
                         params["after"] = str(after)
-                    reply = client.public_get_market_candles(params)
+                    if page == 0:
+                        reply = client.public_get_market_candles(params)
+                    else:
+                        reply = client.public_get_market_history_candles(params)
+                    page += 1
                     data = reply.get("data") or []
                     if not data:
                         break

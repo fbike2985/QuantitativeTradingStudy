@@ -18,22 +18,19 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
   const current = data?.flagship.config;
 
   const [instrument, setInstrument] = useState(current?.instrument || "BTC-USDT");
-  const [bar, setBar] = useState(current?.bar || "5m");
+  const [bar, setBar] = useState(current?.bar || "15m");
   const [orderUsdt, setOrderUsdt] = useState(current?.order_usdt || 1000);
-  const [stopLossPct, setStopLossPct] = useState(current?.stop_loss_pct || 1.2);
-  const [beTrigger, setBeTrigger] = useState(current?.breakeven_trigger_pct || 0.8);
-  const [beFloor, setBeFloor] = useState(current?.breakeven_floor_pct || 0.2);
-  const [trTrigger, setTrTrigger] = useState(current?.trailing_trigger_pct || 1.5);
-  const [trDrop, setTrDrop] = useState(current?.trailing_drop_pct || 0.5);
-  const [cooldownMin, setCooldownMin] = useState(current?.cooldown_minutes ?? 20);
-  const [tpCooldownMin, setTpCooldownMin] = useState(current?.tp_cooldown_minutes ?? 15);
-  const [trendEma, setTrendEma] = useState(current?.params.trend_ema || 40);
-  const [pullbackEma, setPullbackEma] = useState(current?.params.pullback_ema || 11);
-  const [rsiEntry, setRsiEntry] = useState(current?.params.rsi_entry || 56);
-  const [volMult, setVolMult] = useState(current?.params.vol_mult || 0.65);
-  const [maxBiasPct, setMaxBiasPct] = useState(current?.params.max_bias_pct ?? 1.6);
-  const [htfFilter, setHtfFilter] = useState((current?.params.htf_filter ?? 1) === 1);
-  const [btLimit, setBtLimit] = useState(288);
+  const [cooldownMin, setCooldownMin] = useState(current?.cooldown_minutes ?? 90);
+  const [donchianPeriod, setDonchianPeriod] = useState(current?.params.donchian_period ?? 30);
+  const [trendEma, setTrendEma] = useState(current?.params.trend_ema ?? 100);
+  const [slopeBars, setSlopeBars] = useState(current?.params.slope_bars ?? 8);
+  const [adxMin, setAdxMin] = useState(current?.params.adx_min ?? 15);
+  const [volMult, setVolMult] = useState(current?.params.vol_mult ?? 1.2);
+  const [maxBiasAtr, setMaxBiasAtr] = useState(current?.params.max_bias_atr ?? 5.0);
+  const [slAtrMult, setSlAtrMult] = useState(current?.params.sl_atr_mult ?? 2.2);
+  const [trailArmAtr, setTrailArmAtr] = useState(current?.params.trail_arm_atr_mult ?? 3.2);
+  const [trailDropAtr, setTrailDropAtr] = useState(current?.params.trail_drop_atr_mult ?? 1.8);
+  const [btLimit, setBtLimit] = useState(2000);
 
   const [btLoading, setBtLoading] = useState(false);
   const [saveLoading, setSaveLoading] = useState(false);
@@ -41,13 +38,16 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
   const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const buildParams = (): FlagshipConfig["params"] => ({
+    donchian_period: donchianPeriod,
     trend_ema: trendEma,
-    pullback_ema: pullbackEma,
-    rsi_period: 7,
-    rsi_entry: rsiEntry,
+    slope_bars: slopeBars,
+    adx_min: adxMin,
     vol_mult: volMult,
-    max_bias_pct: maxBiasPct,
-    htf_filter: htfFilter ? 1 : 0,
+    max_bias_atr: maxBiasAtr,
+    atr_period: 14,
+    sl_atr_mult: slAtrMult,
+    trail_arm_atr_mult: trailArmAtr,
+    trail_drop_atr_mult: trailDropAtr,
   });
 
   const handleBacktest = async (overrideLimit?: number) => {
@@ -62,13 +62,13 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         params: buildParams(),
         initial_capital: 5000,
         order_usdt: orderUsdt,
-        stop_loss_pct: stopLossPct,
-        breakeven_trigger_pct: beTrigger,
-        breakeven_floor_pct: beFloor,
-        trailing_trigger_pct: trTrigger,
-        trailing_drop_pct: trDrop,
+        stop_loss_pct: 2.5,
+        breakeven_trigger_pct: 0.0,
+        breakeven_floor_pct: 0.0,
+        trailing_trigger_pct: 4.0,
+        trailing_drop_pct: 2.5,
         cooldown_minutes: cooldownMin,
-        tp_cooldown_minutes: tpCooldownMin,
+        tp_cooldown_minutes: 0,
       });
       setReport(res);
     } catch (e) {
@@ -89,19 +89,16 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
     setInstrument(current.instrument);
     setBar(current.bar);
     setOrderUsdt(current.order_usdt);
-    setStopLossPct(current.stop_loss_pct);
-    setBeTrigger(current.breakeven_trigger_pct);
-    setBeFloor(current.breakeven_floor_pct);
-    setTrTrigger(current.trailing_trigger_pct);
-    setTrDrop(current.trailing_drop_pct);
     setCooldownMin(current.cooldown_minutes);
-    setTpCooldownMin(current.tp_cooldown_minutes ?? 15);
-    setTrendEma(current.params.trend_ema);
-    setPullbackEma(current.params.pullback_ema);
-    setRsiEntry(current.params.rsi_entry);
-    setVolMult(current.params.vol_mult);
-    setMaxBiasPct(current.params.max_bias_pct ?? 1.6);
-    setHtfFilter((current.params.htf_filter ?? 1) === 1);
+    setDonchianPeriod(current.params.donchian_period ?? 30);
+    setTrendEma(current.params.trend_ema ?? 100);
+    setSlopeBars(current.params.slope_bars ?? 8);
+    setAdxMin(current.params.adx_min ?? 15);
+    setVolMult(current.params.vol_mult ?? 1.2);
+    setMaxBiasAtr(current.params.max_bias_atr ?? 5.0);
+    setSlAtrMult(current.params.sl_atr_mult ?? 2.2);
+    setTrailArmAtr(current.params.trail_arm_atr_mult ?? 3.2);
+    setTrailDropAtr(current.params.trail_drop_atr_mult ?? 1.8);
   }, [cfgKey]);
 
   const handleSave = async () => {
@@ -112,17 +109,17 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         instrument,
         bar,
         order_usdt: orderUsdt,
-        stop_loss_pct: stopLossPct,
-        breakeven_trigger_pct: beTrigger,
-        breakeven_floor_pct: beFloor,
-        trailing_trigger_pct: trTrigger,
-        trailing_drop_pct: trDrop,
+        stop_loss_pct: 2.5,
+        breakeven_trigger_pct: 0.0,
+        breakeven_floor_pct: 0.0,
+        trailing_trigger_pct: 4.0,
+        trailing_drop_pct: 2.5,
         cooldown_minutes: cooldownMin,
-        tp_cooldown_minutes: tpCooldownMin,
+        tp_cooldown_minutes: 0,
         params: buildParams(),
       });
       onFlagshipUpdated(next);
-      setMsg({ kind: "ok", text: "参数已保存并热更新到正在运行的短线旗舰策略！" });
+      setMsg({ kind: "ok", text: "参数已保存并热更新到正在运行的 15m 多因子短线旗舰策略！" });
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof Error ? e.message : "保存失败" });
     } finally {
@@ -188,8 +185,8 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         <div className="flex items-center gap-2">
           <Sliders className="w-4 h-4 text-teal-400" />
           <div>
-            <h2 className="font-bold text-base">持续优化「唯一短线旗舰策略」</h2>
-            <p className="text-xs text-[var(--text-secondary)]">调整参数 → 先用历史数据验证 → 满意再一键应用</p>
+            <h2 className="font-bold text-base">15m 唐奇安多因子突破 · 旗舰短线策略</h2>
+            <p className="text-xs text-[var(--text-secondary)]">五因子协同 + 纯 ATR 右尾追踪 · 弱市自动空仓</p>
           </div>
         </div>
 
@@ -209,16 +206,16 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
             </select>
           </div>
           <div>
-            <label className="block text-xs text-[var(--text-secondary)] mb-1">短线周期</label>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">策略周期</label>
             <select
               value={bar}
               onChange={(e) => setBar(e.target.value)}
               className="w-full rounded-lg px-2.5 py-2 text-sm bg-[var(--bg-subtle)] border border-[var(--border-card)]"
             >
-              <option value="1m">1 分钟（超短）</option>
-              <option value="3m">3 分钟</option>
-              <option value="5m">5 分钟（推荐）</option>
-              <option value="15m">15 分钟</option>
+              <option value="15m">15 分钟（短线旗舰推荐）</option>
+              <option value="1H">1 小时</option>
+              <option value="4H">4 小时（长波段）</option>
+              <option value="5m">5 分钟</option>
             </select>
           </div>
         </div>
@@ -241,34 +238,25 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
         <div className="space-y-2.5 pt-2 border-t border-[var(--border-card)]">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-400">
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>三级保护与防接飞刀设置</span>
+            <span>纯 ATR 右尾止损与追踪止盈（已停用保本盾防掐断大波）</span>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            <NumField label="硬止损线 (%)" help="亏这么多立刻割肉" value={stopLossPct} step={0.1} onChange={setStopLossPct} />
-            <NumField label="止损冷静期 (分钟)" help="割肉后多久禁止再买" value={cooldownMin} step={5} onChange={setCooldownMin} />
-            <NumField label="止盈冷静期 (分钟)" help="止盈落袋后防高位秒接回" value={tpCooldownMin} step={5} onChange={setTpCooldownMin} />
-            <NumField label="保本触发涨幅 (%)" help="涨到这开启保本盾" value={beTrigger} step={0.1} onChange={setBeTrigger} />
-            <NumField label="保本底线 (%)" help="最差守住这点利润" value={beFloor} step={0.05} onChange={setBeFloor} />
-            <NumField label="追踪止盈触发 (%)" help="涨到这开始盯最高价" value={trTrigger} step={0.1} onChange={setTrTrigger} />
-            <NumField label="最高点回撤卖出 (%)" help="从高点跌这么多落袋" value={trDrop} step={0.05} onChange={setTrDrop} />
+            <NumField label="硬止损倍数 (ATR)" help="默认 2.2×ATR 止损" value={slAtrMult} step={0.1} onChange={setSlAtrMult} />
+            <NumField label="追踪启动倍数 (ATR)" help="默认浮盈 3.2×ATR 启动" value={trailArmAtr} step={0.1} onChange={setTrailArmAtr} />
+            <NumField label="追踪回撤倍数 (ATR)" help="默认回撤 1.8×ATR 落袋" value={trailDropAtr} step={0.1} onChange={setTrailDropAtr} />
+            <NumField label="止损冷静期 (分钟)" help="15m 默认 90 分（6 根）" value={cooldownMin} step={15} onChange={setCooldownMin} />
           </div>
         </div>
 
         <div className="space-y-2.5 pt-2 border-t border-[var(--border-card)]">
-          <div className="text-xs font-semibold text-[var(--text-secondary)]">买点灵敏度与防追高门控</div>
+          <div className="text-xs font-semibold text-[var(--text-secondary)]">五因子入场门控（趋势 / 突破 / 动能 / 放量 / 防追高）</div>
           <div className="grid grid-cols-2 gap-3">
-            <NumField label="大方向生命线 (EMA)" help="默认 40~45，越大越稳" value={trendEma} step={5} onChange={setTrendEma} />
-            <NumField label="短线均价线 (EMA)" help="默认 11~12，回踩这里买" value={pullbackEma} step={1} onChange={setPullbackEma} />
-            <NumField label="回调强弱上限 (RSI)" help="越低越保守，默认 55" value={rsiEntry} step={2} onChange={setRsiEntry} />
-            <NumField label="成交量倍数要求" help="默认 0.65，过滤死盘" value={volMult} step={0.05} onChange={setVolMult} />
-            <NumField label="防追高乖离上限 (%)" help="高于生命线超此值不追" value={maxBiasPct} step={0.1} onChange={setMaxBiasPct} />
-            <div className="flex flex-col justify-end pb-1">
-              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-                <input type="checkbox" checked={htfFilter} onChange={(e) => setHtfFilter(e.target.checked)} />
-                <span>开启 15 分钟大周期共振</span>
-              </label>
-              <div className="text-[11px] text-[var(--text-muted)] mt-0.5">大周期阴跌时屏蔽假反弹</div>
-            </div>
+            <NumField label="唐奇安突破周期 (DC)" help="突破前 N 根最高点（默认 30）" value={donchianPeriod} step={2} onChange={setDonchianPeriod} />
+            <NumField label="大方向生命线 (EMA)" help="15m EMA100 ≈ 25 小时生命线" value={trendEma} step={5} onChange={setTrendEma} />
+            <NumField label="生命线斜率窗口 (根)" help="15m 默认 8 根（2 小时斜率>=0）" value={slopeBars} step={1} onChange={setSlopeBars} />
+            <NumField label="趋势动能门槛 (ADX14)" help="默认 >= 15 过滤无方向横盘" value={adxMin} step={1} onChange={setAdxMin} />
+            <NumField label="放量确认倍数" help="默认 >= 1.2 倍 20 根均量" value={volMult} step={0.1} onChange={setVolMult} />
+            <NumField label="防追高乖离上限 (ATR)" help="距生命线超 N×ATR 拒追顶（默认 5.0）" value={maxBiasAtr} step={0.5} onChange={setMaxBiasAtr} />
           </div>
         </div>
 
@@ -277,8 +265,8 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
             <span className="text-[var(--text-secondary)]">回测历史窗口</span>
             <div className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5 border border-[var(--border-card)]">
               {[
-                { val: 288, label: "近 24 小时 (288根)" },
-                { val: 720, label: "近 2.5 天 (720根)" },
+                { val: 672, label: "近 7 天 (672根)" },
+                { val: 2000, label: "近 21 天 (2000根)" },
               ].map((opt) => (
                 <button
                   key={opt.val}
@@ -302,7 +290,7 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
             className="w-full py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             <TrendingUp className="w-4 h-4" />
-            {btLoading ? `正在用最近 ${btLimit} 根短线数据测试…` : `1. 用最近 ${btLimit} 根历史数据测试这套参数`}
+            {btLoading ? `正在用最近 ${btLimit} 根历史 K 线保守回测…` : `1. 用最近 ${btLimit} 根历史数据验证这套参数`}
           </button>
           <button
             onClick={handleSave}
@@ -357,10 +345,17 @@ export function StrategyView({ dark, data, onFlagshipUpdated, onRefreshDashboard
           </div>
 
           <div className="card p-4 tabular-nums">
-            <div className="text-xs text-[var(--text-secondary)]">胜率 / 最大回撤</div>
-            <div className="text-xl font-bold mt-1">{m ? `${m.win_rate_pct}%` : "—"}</div>
+            <div className="text-xs text-[var(--text-secondary)]">胜率 / 每笔净收益成本比</div>
+            <div className="text-xl font-bold mt-1">
+              {m ? `${m.win_rate_pct}%` : "—"}
+              {m && m.net_to_cost_ratio !== undefined && (
+                <span className={`text-sm ml-2 ${m.net_to_cost_ratio >= 0.5 ? "text-emerald-400" : "text-rose-400"}`}>
+                  ({m.net_to_cost_ratio >= 0 ? "+" : ""}{m.net_to_cost_ratio.toFixed(2)}x)
+                </span>
+              )}
+            </div>
             <div className="text-xs text-rose-400 mt-0.5">
-              {m ? `最惨回撤 ${m.max_drawdown_pct.toFixed(2)}% · 共 ${m.trade_count} 笔` : "—"}
+              {m ? `最大回撤 ${m.max_drawdown_pct.toFixed(2)}% · 共 ${m.trade_count} 笔` : "—"}
             </div>
           </div>
         </div>

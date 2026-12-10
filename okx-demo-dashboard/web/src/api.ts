@@ -35,11 +35,19 @@ export interface FlagshipConfig {
   cooldown_minutes: number;
   tp_cooldown_minutes?: number;
   params: {
+    donchian_period?: number;
     trend_ema: number;
-    pullback_ema: number;
-    rsi_period: number;
-    rsi_entry: number;
+    slope_bars?: number;
+    adx_min?: number;
     vol_mult: number;
+    max_bias_atr?: number;
+    atr_period?: number;
+    sl_atr_mult?: number;
+    trail_arm_atr_mult?: number;
+    trail_drop_atr_mult?: number;
+    pullback_ema?: number;
+    rsi_period?: number;
+    rsi_entry?: number;
     max_bias_pct?: number;
     htf_filter?: number;
   };
@@ -84,7 +92,9 @@ export interface FlagshipSnapshot {
     htf_bullish?: boolean;
     htf_label?: string;
     atr_pct?: number;
+    adx_14?: number;
     bias_pct?: number;
+    bias_atr?: number;
     action: string;
     headline: string;
     explanation: string;
@@ -228,6 +238,8 @@ export interface BacktestReport {
     trade_count: number;
     win_rate_pct: number;
     profit_factor: number;
+    net_per_trade_usd?: number;
+    net_to_cost_ratio?: number;
     open_position: boolean;
   };
   series: {
